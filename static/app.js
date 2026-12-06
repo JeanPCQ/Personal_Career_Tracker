@@ -47,9 +47,25 @@ const pad = (n) => String(n).padStart(2, "0");
 const idLabel = (id) => "#" + String(id).padStart(3, "0");
 const dateFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 
+const JOB_SITE_DOMAINS = {
+  Indeed: ["indeed.com", "indeed.co.uk", "indeed.ca", "indeed.com.au", "indeed.co.in"],
+  Workday: ["workday.com", "myworkdayjobs.com"],
+  LinkedIn: ["linkedin.com"],
+};
+
 function todayISO() {
   const d = new Date();
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function jobSiteLabel(url) {
+  if (url.toLowerCase().includes("icims")) return "ICIMS";
+  let hostname;
+  try { hostname = new URL(url).hostname.toLowerCase().replace(/^www\./, ""); }
+  catch { return "Portal"; }
+  for (const [name, domains] of Object.entries(JOB_SITE_DOMAINS)) {
+    if (domains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`))) return name;
+  }
+  return "Portal";
 }
 function fmtDate(iso) {
   if (!iso) return "";
@@ -336,7 +352,7 @@ function renderTable() {
     }, el("div", { class: "th" }, sortBtn, filterBtn)));
     if (col.key === "id") {
       headRow.append(el("th", { scope: "col", class: "col-link" },
-        el("span", { class: "link-head" }, "Link")));
+        el("span", { class: "link-head" }, "Source")));
     }
   });
 
@@ -399,7 +415,7 @@ function renderJobLink(app) {
           rel: "noopener noreferrer",
           title: "Open job posting",
           "aria-label": `Open job posting for ${app.company}`,
-        }, "↗")
+        }, jobSiteLabel(url))
       : el("span", { class: "job-link-empty", title: "No job link" }, "—"));
 }
 

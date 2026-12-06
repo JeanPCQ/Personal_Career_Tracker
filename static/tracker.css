@@ -159,20 +159,22 @@
 .grid td { vertical-align: middle; }
 
 .col-id { width: 1%; }
-.col-link { width: 42px; }
-.grid td.col-link, .grid th.col-link { text-align: center; }
+.col-link { width: 1%; }
+.grid td.col-link, .grid th.col-link { text-align: left; }
 .grid th.col-link { padding: 7px 8px; }
 .link-head { white-space: nowrap; }
 .job-link {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
+  display: inline-block;
+  max-width: 140px;
+  padding: 3px 5px;
   border-radius: 4px;
   color: var(--accent);
-  font-size: 17px;
-  line-height: 1;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   text-decoration: none;
+  vertical-align: middle;
+  white-space: nowrap;
 }
 .job-link:hover { background: var(--hover); color: var(--accent-hover); }
 .job-link-empty { color: var(--muted); }
