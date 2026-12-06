@@ -45,6 +45,7 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 const fmt = (n) => n.toLocaleString();
 const pad = (n) => String(n).padStart(2, "0");
 const idLabel = (id) => "#" + String(id).padStart(3, "0");
+const jobHuntIdLabel = (id) => "JH-" + String(id).padStart(3, "0");
 const dateFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 
 const JOB_SITE_DOMAINS = {
@@ -90,6 +91,16 @@ const state = {
   filters: new Map(),    // column index -> Set(allowed keys)
   search: "",
   page: 0,
+  loaded: false,
+};
+
+const jobHuntState = {
+  sources: [],
+  jobs: [],
+  criteria: null,
+  query: "",
+  chartRows: [],
+  chartView: [],
   loaded: false,
 };
 
@@ -184,6 +195,218 @@ async function loadAll() {
   }
   rebuildRows();
   render();
+}
+
+async function loadJobHunt() {
+  try {
+    const [sources, jobs, criteria] = await Promise.all([
+      api("/api/job-hunting/sources"),
+      api("/api/job-hunting/jobs"),
+      api("/api/job-hunting/criteria"),
+    ]);
+    jobHuntState.sources = sources;
+    jobHuntState.jobs = jobs;
+    jobHuntState.criteria = criteria;
+    jobHuntState.chartRows = jobs.map((job) => [
+      job.company, job.title, job.location || "", job.source, job.status,
+      job.post_date || "", job.first_seen_at.slice(0, 10),
+    ]);
+    jobHuntState.loaded = true;
+    setJobHuntFeedback("");
+    renderJobHunt();
+    return true;
+  } catch (e) {
+    setJobHuntFeedback(e.message, true);
+    return false;
+  }
+}
+
+function setJobHuntFeedback(message, isError = false) {
+  const feedback = $("#job-hunt-feedback");
+  feedback.textContent = message;
+  feedback.hidden = !message;
+  feedback.classList.toggle("error", isError);
+}
+
+function renderJobHuntSources() {
+  $("#job-hunt-source-count").textContent =
+    `${jobHuntState.sources.length} compan${jobHuntState.sources.length === 1 ? "y" : "ies"}`;
+  const list = $("#job-hunt-sources");
+  if (!jobHuntState.sources.length) {
+    list.replaceChildren(el("p", { class: "job-hunt-empty-message" },
+      "No company boards tracked. Add a hosted careers-board URL to start."));
+    return;
+  }
+  list.replaceChildren(...jobHuntState.sources.map((source) => {
+    const refreshed = source.last_checked_at
+      ? `Last refreshed ${fmtDate(source.last_checked_at.slice(0, 10))}`
+      : "Not refreshed yet";
+    const refresh = el("button", {
+      type: "button", class: "btn btn-quiet btn-small",
+      onclick: () => refreshJobSource(source.id),
+    }, "Refresh");
+    const remove = el("button", {
+      type: "button", class: "btn btn-quiet btn-small",
+      onclick: () => removeJobSource(source),
+    }, "Stop tracking");
+    return el("div", { class: "source-entry" },
+      el("div", { class: "source-entry-info" },
+        el("span", { class: "source-entry-name" }, source.name),
+        el("span", { class: "source-entry-meta" }, `${source.provider_label} · ${refreshed}`),
+        source.last_error ? el("span", { class: "source-entry-error" }, source.last_error) : null),
+      el("div", { class: "source-entry-actions" }, refresh, remove));
+  }));
+}
+
+function renderJobHunt() {
+  renderJobHuntSources();
+  const criteria = jobHuntState.criteria;
+  $("#job-hunt-criteria-summary").textContent = criteria
+    ? `Keeping titles matching any of: ${criteria.title_terms.join(", ")}; locations: ${criteria.locations.join(", ")}. Other postings are discarded.`
+    : "";
+  const query = jobHuntState.query;
+  const indexes = [];
+  jobHuntState.jobs.forEach((job, index) => {
+    if ([job.company, job.title, job.location, job.source, job.status].filter(Boolean)
+      .join(" ").toLowerCase().includes(query)) indexes.push(index);
+  });
+  const jobs = indexes.map((index) => jobHuntState.jobs[index]);
+  jobHuntState.chartView = indexes;
+  $("#job-hunt-count").textContent = `${fmt(jobs.length)} listing${jobs.length === 1 ? "" : "s"}`;
+
+  const table = $("#job-hunt-grid");
+  const head = el("tr", {},
+    ...["Job ID", "Source", "Company", "Job title", "Status", "Location", "Posted", "First seen", "Action"]
+      .map((label) => el("th", { scope: "col" }, label)));
+  const tbody = el("tbody");
+  for (const job of jobs) {
+    const action = job.application_id
+      ? el("button", {
+        type: "button", class: "btn btn-quiet btn-small",
+        onclick: () => openDetail(job.application_id),
+      }, `View ${idLabel(job.application_id)}`)
+      : el("button", {
+        type: "button", class: "btn btn-primary btn-small",
+        onclick: () => markJobApplied(job),
+      }, "Mark applied");
+    const source = job.job_url
+      ? el("a", { class: "job-link", href: job.job_url, target: "_blank", rel: "noopener noreferrer" }, job.source)
+      : job.source;
+    tbody.append(el("tr", {},
+      el("td", { class: "col-job-id" }, jobHuntIdLabel(job.id)),
+      el("td", { class: "col-source" }, source),
+      el("td", { class: "col-company" }, job.company),
+      el("td", { class: "col-title" }, job.title),
+      el("td", {}, el("span", {
+        class: `job-hunt-status${job.status === "Applied" ? " is-applied" : ""}`,
+      }, job.status)),
+      el("td", { class: "col-location" }, job.location || ""),
+      el("td", { class: "col-date" }, fmtDate(job.post_date)),
+      el("td", { class: "col-date" }, fmtDate(job.first_seen_at.slice(0, 10))),
+      el("td", { class: "col-action" }, action)));
+  }
+  table.replaceChildren(el("thead", {}, head), tbody);
+  const hasJobs = jobs.length > 0;
+  $("#job-hunt-grid-wrap").hidden = !hasJobs;
+  $("#job-hunt-empty").hidden = hasJobs;
+  const emptyTitle = $("#job-hunt-empty .empty-title");
+  const emptyHint = $("#job-hunt-empty p:not(.empty-title)");
+  if (!hasJobs && query) {
+    emptyTitle.textContent = "No openings match";
+    emptyHint.textContent = "Try another search.";
+  } else if (!hasJobs) {
+    emptyTitle.textContent = "No matching openings found";
+    emptyHint.textContent = "Track or refresh a supported company board. If you apply to another role, add it in Job Tracking.";
+  }
+  notifyJobHuntingCharts();
+}
+
+async function refreshJobSource(sourceId) {
+  setJobHuntFeedback("Refreshing openings…");
+  try {
+    const result = await api(`/api/job-hunting/sources/${sourceId}/refresh`, { method: "POST" });
+    await loadJobHunt();
+    setJobHuntFeedback(
+      `Found ${fmt(result.found)} matching opening${result.found === 1 ? "" : "s"}; ${fmt(result.new)} new.` +
+      (result.discarded ? ` Discarded ${fmt(result.discarded)} outside your criteria.` : "") +
+      (result.complete ? "" : " The board result may be capped."));
+  } catch (e) {
+    await loadJobHunt();
+    setJobHuntFeedback(e.message, true);
+  }
+}
+
+async function refreshAllJobSources() {
+  if (!jobHuntState.sources.length) {
+    setJobHuntFeedback("Track a company board before refreshing openings.", true);
+    return;
+  }
+  setJobHuntFeedback("Refreshing company boards…");
+  const errors = [];
+  let total = 0;
+  let discarded = 0;
+  let capped = 0;
+  for (const source of jobHuntState.sources) {
+    try {
+      const result = await api(`/api/job-hunting/sources/${source.id}/refresh`, { method: "POST" });
+      total += result.found;
+      discarded += result.discarded || 0;
+      if (!result.complete) capped++;
+    } catch (e) {
+      errors.push(`${source.name}: ${e.message}`);
+    }
+  }
+  await loadJobHunt();
+  if (errors.length) setJobHuntFeedback(errors.join(" "), true);
+  else setJobHuntFeedback(
+    `Found ${fmt(total)} matching opening${total === 1 ? "" : "s"} across ${jobHuntState.sources.length} company board${jobHuntState.sources.length === 1 ? "" : "s"}.` +
+    (discarded ? ` Discarded ${fmt(discarded)} outside your criteria.` : "") +
+    (capped ? ` ${capped} board${capped === 1 ? " was" : "s were"} capped.` : ""));
+}
+
+async function removeJobSource(source) {
+  if (!window.confirm(`Stop tracking ${source.name}? Its unapplied openings will be removed from Job Hunting.`)) return;
+  try {
+    await api(`/api/job-hunting/sources/${source.id}`, { method: "DELETE" });
+    await loadJobHunt();
+    toast(`Stopped tracking ${source.name}`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function markJobApplied(job) {
+  try {
+    const result = await api(`/api/job-hunting/jobs/${job.id}/apply`, { method: "POST" });
+    upsertApp(result.application);
+    await loadJobHunt();
+    toast(result.created
+      ? `Added ${idLabel(result.application.id)} to Job Tracking with an application log`
+      : `Already in Job Tracking as ${idLabel(result.application.id)}; no duplicate created`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function setActiveView(view) {
+  const hunting = view === "hunting";
+  $("#tracker-view").hidden = hunting;
+  $("#job-hunting-view").hidden = !hunting;
+  $("#job-hunt-actions").hidden = !hunting;
+  $("#add-btn").hidden = hunting;
+  $("#search-label").textContent = hunting ? "Search job openings" : "Search applications";
+  $("#search").placeholder = hunting
+    ? "Search title, company, location"
+    : "Search company, title, contacts, logs";
+  $("#search").value = hunting ? jobHuntState.query : state.search;
+  $$("[data-view]", $("#section-tabs")).forEach((button) => {
+    if (button.dataset.view === view) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  if (hunting) {
+    if (jobHuntState.loaded) renderJobHunt();
+    else loadJobHunt();
+  }
 }
 
 function rebuildRows() {
@@ -624,6 +847,75 @@ addForm.addEventListener("submit", async (e) => {
     $("#add-error").textContent = err.message;
   }
 });
+
+/* --------------------------------------------------------- job hunting */
+
+const jobSourceDialog = $("#job-source-dialog");
+const jobSourceForm = $("#job-source-form");
+const jobHuntCriteriaDialog = $("#job-hunt-criteria-dialog");
+const jobHuntCriteriaForm = $("#job-hunt-criteria-form");
+
+async function openJobHuntCriteria() {
+  jobHuntCriteriaForm.reset();
+  $("#job-hunt-criteria-error").textContent = "";
+  try {
+    const criteria = jobHuntState.criteria || await api("/api/job-hunting/criteria");
+    jobHuntState.criteria = criteria;
+    jobHuntCriteriaForm.elements.title_terms.value = criteria.title_terms.join("\n");
+    jobHuntCriteriaForm.elements.locations.value = criteria.locations.join("\n");
+    jobHuntCriteriaDialog.showModal();
+    jobHuntCriteriaForm.elements.title_terms.focus();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+jobHuntCriteriaForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = {
+    title_terms: jobHuntCriteriaForm.elements.title_terms.value,
+    locations: jobHuntCriteriaForm.elements.locations.value,
+  };
+  try {
+    const result = await api("/api/job-hunting/criteria", { method: "PUT", body });
+    jobHuntCriteriaDialog.close();
+    const loaded = await loadJobHunt();
+    if (loaded) {
+      const removed = result.discarded || 0;
+      setJobHuntFeedback(
+        `Criteria saved.${removed ? ` Removed ${fmt(removed)} nonmatching Job Hunting listing${removed === 1 ? "" : "s"}.` : ""} Refresh company boards to find new matches.`);
+    }
+  } catch (err) {
+    $("#job-hunt-criteria-error").textContent = err.message;
+  }
+});
+
+closeOnBackdrop(jobHuntCriteriaDialog);
+
+function openJobSource() {
+  jobSourceForm.reset();
+  $("#job-source-error").textContent = "";
+  jobSourceDialog.showModal();
+  jobSourceForm.elements.name.focus();
+}
+
+jobSourceForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = {
+    name: jobSourceForm.elements.name.value.trim(),
+    source_url: jobSourceForm.elements.source_url.value.trim(),
+  };
+  try {
+    const source = await api("/api/job-hunting/sources", { method: "POST", body });
+    jobSourceDialog.close();
+    await loadJobHunt();
+    await refreshJobSource(source.id);
+  } catch (err) {
+    $("#job-source-error").textContent = err.message;
+  }
+});
+
+closeOnBackdrop(jobSourceDialog);
 
 /* ------------------------------------------------------ details pop-up */
 
@@ -1199,6 +1491,27 @@ function notifyCharts() {
   document.dispatchEvent(new CustomEvent("sqlx:results", { detail: snapshot() }));
 }
 
+const JOB_HUNT_CHART_COLUMNS = [
+  "Company", "Job title", "Location", "Source", "Status", "Post date", "First seen",
+];
+
+function jobHuntSnapshot() {
+  const filters = jobHuntState.query ? { Search: [jobHuntState.query] } : {};
+  return {
+    file: { name: "Job Hunting", path: "job-hunting" },
+    columns: JOB_HUNT_CHART_COLUMNS,
+    rows: jobHuntState.chartRows,
+    view: jobHuntState.chartView,
+    numeric: JOB_HUNT_CHART_COLUMNS.map(() => false),
+    filters,
+    hasResult: jobHuntState.loaded && jobHuntState.chartRows.length > 0,
+  };
+}
+
+function notifyJobHuntingCharts() {
+  document.dispatchEvent(new CustomEvent("job-hunting:results", { detail: jobHuntSnapshot() }));
+}
+
 window.SQLX = {
   snapshot,
   getFilters: filtersByName,
@@ -1228,29 +1541,74 @@ window.SQLX = {
   defaultSplit: "Status",
 };
 
+window.JobHuntingSQLX = {
+  snapshot: jobHuntSnapshot,
+  getFilters: () => (jobHuntState.query ? { Search: [jobHuntState.query] } : {}),
+  setFilters(byName) {
+    const search = byName?.Search;
+    jobHuntState.query = Array.isArray(search) ? String(search[0] || "").toLowerCase() : "";
+    $("#search").value = jobHuntState.query;
+    renderJobHunt();
+  },
+  rowWord: "job listings",
+  countLabel: "Count",
+  tableName: "Job Hunting",
+  emptyMessage: "Add or refresh openings to chart them.",
+  emptySummary: "Add or refresh openings to chart them",
+  preferX: /post date|first seen/i,
+  defaultSplit: "Source",
+};
+
 /* ----------------------------------------------------------------- wiring */
 
 let searchTimer;
 $("#search").addEventListener("input", () => {
   clearTimeout(searchTimer);
+  const hunting = !$("#job-hunting-view").hidden;
+  const query = $("#search").value.trim().toLowerCase();
   searchTimer = setTimeout(() => {
-    state.search = $("#search").value.trim().toLowerCase();
-    state.page = 0;
-    render();
+    if (hunting) {
+      jobHuntState.query = query;
+      renderJobHunt();
+    } else {
+      state.search = query;
+      state.page = 0;
+      render();
+    }
   }, 120);
 });
 $("#search").addEventListener("keydown", (e) => {
   if (e.key === "Escape" && e.target.value) {
+    clearTimeout(searchTimer);
     e.target.value = "";
-    state.search = "";
-    render();
-  } else if (e.key === "Enter" && state.view.length === 1) {
+    if ($("#job-hunting-view").hidden) {
+      state.search = "";
+      render();
+    } else {
+      jobHuntState.query = "";
+      renderJobHunt();
+    }
+  } else if (e.key === "Enter" && $("#job-hunting-view").hidden && state.view.length === 1) {
     openDetail(state.apps[state.view[0]].id);
+  } else if (e.key === "Enter" && !$("#job-hunting-view").hidden && jobHuntState.chartView.length === 1) {
+    const job = jobHuntState.jobs[jobHuntState.chartView[0]];
+    if (job.application_id) openDetail(job.application_id);
+    else if (job.job_url) window.open(job.job_url, "_blank", "noopener");
   }
 });
 
 $("#add-btn").addEventListener("click", openAdd);
 document.addEventListener("click", (e) => { if (e.target.closest('[data-action="add"]')) openAdd(); });
+$("#section-tabs").addEventListener("click", (e) => {
+  const button = e.target.closest("[data-view]");
+  if (button) setActiveView(button.dataset.view);
+});
+$("#add-job-source").addEventListener("click", openJobSource);
+$("#edit-job-hunt-criteria").addEventListener("click", openJobHuntCriteria);
+document.addEventListener("click", (e) => {
+  if (e.target.closest('[data-action="add-job-source"]')) openJobSource();
+});
+$("#refresh-job-sources").addEventListener("click", refreshAllJobSources);
 $("#download-csv").addEventListener("click", downloadCsv);
 
 $("#pager").addEventListener("click", (e) => {
