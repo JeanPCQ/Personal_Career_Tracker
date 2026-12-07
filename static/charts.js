@@ -5,30 +5,21 @@
    Settings read as a sentence:
      Show [Total] of [Qty] by [Month] of [Demand Date] split by [Backorder]
 
-   app.js sends "sqlx:results" whenever the table changes and exposes
-   window.SQLX for reading/setting filters. Saved charts live in this browser. */
+   Each table exposes a snapshot/filter adapter; saved charts live in this browser. */
 
-(function () {
-  "use strict";
+"use strict";
 
-  if (typeof Chart === "undefined") {
-    document.getElementById("graph-body").textContent =
-      "The chart library didn't load. Check that static/chart.umd.min.js is in the static folder.";
-    return;
-  }
-
+function mountGraphInstance(HOST, { panelId, bodyId, summaryId, eventName, storagePrefix }) {
   /* ------------------------------------------------------------ settings */
 
-  // The page that hosts the chart can set its own words (see window.SQLX in app.js).
-  const HOST = window.SQLX || {};
   const ROW_WORD = HOST.rowWord || "rows";
   const COUNT_LABEL = HOST.countLabel || "Number of rows";
   const TABLE_NAME = HOST.tableName || "Table Data";
   const EMPTY_MESSAGE = HOST.emptyMessage || "Run the query, then choose what to chart here.";
   const EMPTY_SUMMARY = HOST.emptySummary || "Run the query to chart it";
 
-  const STORE_SAVED = "sqlx.savedCharts";   // { filePath: [{ name, config, filters }] }
-  const STORE_LAST = "sqlx.lastChart";      // { filePath: config }
+  const STORE_SAVED = `${storagePrefix}.savedCharts`;   // { filePath: [{ name, config, filters }] }
+  const STORE_LAST = `${storagePrefix}.lastChart`;      // { filePath: config }
   const TOP_N = 15;                         // categories shown before "Other"
   const MAX_SPLIT = 12;                     // most distinct values a "split by" column may have
   const MAX_X_NUMERIC = 50;                 // a number column can go along the bottom if it has this few values
@@ -63,9 +54,9 @@
 
   /* --------------------------------------------------------------- state */
 
-  const panel = document.getElementById("graph-panel");
-  const body = document.getElementById("graph-body");
-  const summaryEl = document.getElementById("graph-summary");
+  const panel = document.getElementById(panelId);
+  const body = document.getElementById(bodyId);
+  const summaryEl = document.getElementById(summaryId);
   const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
   let snap = null;        // latest snapshot from app.js
@@ -707,7 +698,7 @@
     if (!name) { ui.nameInput.focus(); return; }
     const all = readStore(STORE_SAVED);
     const list = all[snap.file.path] || [];
-    const entry = { name, config, filters: window.SQLX ? window.SQLX.getFilters() : {} };
+    const entry = { name, config, filters: HOST.getFilters ? HOST.getFilters() : {} };
     const i = list.findIndex((s) => s.name.toLowerCase() === name.toLowerCase());
     if (i >= 0) list[i] = entry; else list.push(entry);
     list.sort((a, b) => collator.compare(a.name, b.name));
@@ -730,7 +721,7 @@
     touched = true;
     activeSaved = name;
     rememberLast();
-    if (window.SQLX) window.SQLX.setFilters(entry.filters || {});   // redraws through sqlx:results
+    if (HOST.setFilters) HOST.setFilters(entry.filters || {});   // redraws through the host's results event
     else { updateControls(); updateSummary(); draw(); }
   }
 
@@ -803,7 +794,7 @@
     draw();
   }
 
-  document.addEventListener("sqlx:results", (e) => onResults(e.detail));
+  document.addEventListener(eventName, (e) => onResults(e.detail));
 
   panel.addEventListener("toggle", () => {
     if (panel.open) {
@@ -815,5 +806,28 @@
   darkQuery.addEventListener("change", () => { destroyChart(); draw(); });
 
   // pick up anything that happened before this file loaded
-  if (window.SQLX) onResults(window.SQLX.snapshot());
-})();
+  if (HOST.snapshot) onResults(HOST.snapshot());
+  }
+
+if (typeof Chart === "undefined") {
+  ["graph-body", "job-hunting-graph-body"].forEach((id) => {
+    const body = document.getElementById(id);
+    if (body) body.textContent =
+      "The chart library didn't load. Check that static/chart.umd.min.js is in the static folder.";
+  });
+} else {
+  mountGraphInstance(window.SQLX || {}, {
+    panelId: "graph-panel",
+    bodyId: "graph-body",
+    summaryId: "graph-summary",
+    eventName: "sqlx:results",
+    storagePrefix: "sqlx",
+  });
+  mountGraphInstance(window.JobHuntingSQLX || {}, {
+    panelId: "job-hunting-graph",
+    bodyId: "job-hunting-graph-body",
+    summaryId: "job-hunting-graph-summary",
+    eventName: "job-hunting:results",
+    storagePrefix: "jobHunting",
+  });
+}

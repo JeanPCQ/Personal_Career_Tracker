@@ -1,0 +1,288 @@
+"""Adapters for public job-board feeds supported by Job Hunting."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, quote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+PROVIDER_LABELS = {
+    "greenhouse": "Greenhouse",
+    "lever": "Lever",
+    "ashby": "Ashby",
+    "workday": "Workday",
+}
+
+_SAFE_BOARD = re.compile(r"[A-Za-z0-9_.-]+\Z")
+_WORKDAY_HOST = re.compile(
+    r"(?P<tenant>[a-z0-9-]+)\.(?P<host>wd\d+)\."
+    r"(?P<domain>myworkdayjobs|myworkdaysite)\.com\Z",
+    re.I,
+)
+_WORKDAY_LOCALE = re.compile(r"[a-z]{2}-[A-Z]{2}\Z", re.I)
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_WORKDAY_PAGE_SIZE = 20
+_WORKDAY_MAX_JOBS = 200
+
+
+class JobSourceError(ValueError):
+    """A board URL is unsupported or its public feed could not be read."""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def parse_board_url(raw_url: str) -> dict:
+    """Identify a supported ATS from its hosted board URL."""
+    url = (raw_url or "").strip()
+    if not url:
+        raise JobSourceError("Enter a company careers-board URL.")
+    if "://" not in url:
+        url = f"https://{url}"
+    if len(url) > 2048:
+        raise JobSourceError("The careers-board URL is too long.")
+
+    try:
+        parsed = urlsplit(url)
+        hostname = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or parsed.username or parsed.password or parsed.port:
+            raise JobSourceError("Use a public HTTPS careers-board URL without a port.")
+    except ValueError as exc:
+        raise JobSourceError("Enter a valid careers-board URL.") from exc
+
+    parts = [part for part in parsed.path.split("/") if part]
+    query = parse_qs(parsed.query)
+    if hostname in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+        board = query.get("for", [""])[0] if parts and parts[0].lower() in {"embed", "job_board"} else ""
+        board = board or (parts[0] if parts else "")
+        provider = "greenhouse"
+    elif hostname == "jobs.lever.co":
+        board = parts[0] if parts else ""
+        provider = "lever"
+    elif hostname == "jobs.ashbyhq.com":
+        board = parts[0] if parts else ""
+        provider = "ashby"
+    else:
+        workday_host = _WORKDAY_HOST.fullmatch(hostname)
+        if not workday_host:
+            raise JobSourceError(
+                "Use a Greenhouse, Lever, Ashby, or Workday hosted careers-board URL."
+            )
+        if parts and _WORKDAY_LOCALE.fullmatch(parts[0]):
+            parts = parts[1:]
+        if not parts:
+            raise JobSourceError("The Workday URL needs its careers-board name.")
+        board = parts[0]
+        provider = "workday"
+        config = {
+            "tenant": workday_host.group("tenant").lower(),
+            "host": workday_host.group("host").lower(),
+            "domain": workday_host.group("domain").lower(),
+            "board": board,
+        }
+        if not _SAFE_BOARD.fullmatch(board) or set(board) == {"."}:
+            raise JobSourceError("The Workday careers-board name is invalid.")
+        return {
+            "provider": provider,
+            "board_key": "|".join(config.values()),
+            "config": config,
+            "source_url": url,
+        }
+
+    if not _SAFE_BOARD.fullmatch(board) or set(board) == {"."}:
+        raise JobSourceError("The careers-board URL needs a valid board name.")
+    return {
+        "provider": provider,
+        "board_key": board.lower(),
+        "config": {},
+        "source_url": url,
+    }
+
+
+def _request_json(url: str, payload: dict | None = None) -> dict | list:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json", "User-Agent": "PersonalCareerTracker/1.0"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    try:
+        with build_opener(_NoRedirect).open(request, timeout=20) as response:
+            body = response.read(_MAX_RESPONSE_BYTES + 1)
+    except HTTPError as exc:
+        if exc.code == 429:
+            raise JobSourceError("The job board is rate-limiting requests. Try again later.") from exc
+        raise JobSourceError(f"The job board returned HTTP {exc.code}.") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise JobSourceError(f"Could not reach the job board: {exc.reason if isinstance(exc, URLError) else exc}") from exc
+    if len(body) > _MAX_RESPONSE_BYTES:
+        raise JobSourceError("The job board response was too large to process.")
+    try:
+        result = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise JobSourceError("The job board returned invalid JSON.") from exc
+    if not isinstance(result, (dict, list)):
+        raise JobSourceError("The job board returned an unexpected response.")
+    return result
+
+
+def _iso_date(value) -> str | None:
+    if not value:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return dt.datetime.fromtimestamp(value / 1000, tz=dt.timezone.utc).date().isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    try:
+        return dt.date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        try:
+            return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            return None
+
+
+def _safe_apply_url(value: str | None, fallback: str) -> str:
+    candidate = str(value or "").strip()
+    try:
+        parsed = urlsplit(candidate)
+        if parsed.scheme.lower() == "https" and parsed.hostname and not parsed.username and not parsed.password:
+            return candidate
+    except ValueError:
+        pass
+    return fallback
+
+
+def _normalized_job(
+    source: dict,
+    external_id,
+    title,
+    location,
+    apply_url,
+    post_date=None,
+) -> dict:
+    source_url = source["source_url"]
+    return {
+        "external_id": str(external_id or apply_url or title),
+        "company": source["name"],
+        "title": str(title or "").strip(),
+        "location": str(location or "").strip(),
+        "post_date": _iso_date(post_date),
+        "job_url": _safe_apply_url(apply_url, source_url),
+        "provider": source["provider"],
+    }
+
+
+def _fetch_workday(source: dict) -> tuple[list[dict], bool]:
+    config = source["config"]
+    tenant, host, domain, board = (
+        config["tenant"], config["host"], config["domain"], config["board"]
+    )
+    base = f"https://{tenant}.{host}.{domain}.com/wday/cxs/{tenant}/{quote(board, safe='')}"
+    jobs = []
+    offset = 0
+    total = None
+    while offset < _WORKDAY_MAX_JOBS:
+        response = _request_json(
+            f"{base}/jobs",
+            {"appliedFacets": {}, "limit": _WORKDAY_PAGE_SIZE, "offset": offset, "searchText": ""},
+        )
+        if not isinstance(response, dict):
+            raise JobSourceError("The Workday board returned an unexpected response.")
+        total = response.get("total", total)
+        try:
+            total = int(total) if total is not None else None
+        except (TypeError, ValueError):
+            total = None
+        batch = response.get("jobPostings")
+        if not isinstance(batch, list):
+            raise JobSourceError("The Workday board returned an unexpected response.")
+        if not batch:
+            break
+        for posting in batch:
+            if not isinstance(posting, dict):
+                raise JobSourceError("The Workday board returned an unexpected posting.")
+            path = str(posting.get("externalPath") or "")
+            apply_url = f"https://{tenant}.{host}.{domain}.com/{quote(board, safe='')}{path}"
+            jobs.append(_normalized_job(
+                source,
+                posting.get("id") or path.rstrip("/").rsplit("/", 1)[-1],
+                posting.get("title"),
+                posting.get("locationsText"),
+                apply_url,
+                posting.get("postedOn"),
+            ))
+        offset += len(batch)
+        if total is not None and offset >= int(total):
+            break
+    complete = total is not None and offset >= int(total)
+    return jobs[:_WORKDAY_MAX_JOBS], complete
+
+
+def fetch_jobs(source: dict) -> tuple[list[dict], bool]:
+    """Fetch and normalize a board's public listings; bool indicates completeness."""
+    provider = source["provider"]
+    board = quote(source["board_key"], safe="")
+    if provider == "workday":
+        return _fetch_workday(source)
+
+    if provider == "greenhouse":
+        response = _request_json(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs")
+        raw_jobs = response.get("jobs") if isinstance(response, dict) else None
+        if not isinstance(raw_jobs, list):
+            raise JobSourceError("Greenhouse returned an unexpected response.")
+        if any(not isinstance(job, dict) for job in raw_jobs):
+            raise JobSourceError("Greenhouse returned an unexpected posting.")
+        jobs = []
+        for job in raw_jobs:
+            location = job.get("location") or {}
+            if not isinstance(location, dict):
+                raise JobSourceError("Greenhouse returned an unexpected location.")
+            jobs.append(_normalized_job(
+                source, job.get("id"), job.get("title"),
+                location.get("name"), job.get("absolute_url"),
+            ))
+    elif provider == "lever":
+        response = _request_json(f"https://api.lever.co/v0/postings/{board}?mode=json")
+        if not isinstance(response, list):
+            raise JobSourceError("Lever returned an unexpected response.")
+        raw_jobs = response
+        if any(not isinstance(job, dict) for job in raw_jobs):
+            raise JobSourceError("Lever returned an unexpected posting.")
+        jobs = []
+        for job in raw_jobs:
+            categories = job.get("categories") or {}
+            if not isinstance(categories, dict):
+                raise JobSourceError("Lever returned unexpected job categories.")
+            jobs.append(_normalized_job(
+                source, job.get("id"), job.get("text"), categories.get("location"),
+                job.get("hostedUrl"), job.get("createdAt"),
+            ))
+    elif provider == "ashby":
+        response = _request_json(f"https://api.ashbyhq.com/posting-api/job-board/{board}")
+        raw_jobs = response.get("jobs") if isinstance(response, dict) else None
+        if not isinstance(raw_jobs, list):
+            raise JobSourceError("Ashby returned an unexpected response.")
+        if any(not isinstance(job, dict) for job in raw_jobs):
+            raise JobSourceError("Ashby returned an unexpected posting.")
+        jobs = [
+            _normalized_job(
+                source,
+                job.get("id") or job.get("jobUrl"),
+                job.get("title"),
+                job.get("location"),
+                job.get("jobUrl") or job.get("applyUrl"),
+                job.get("publishedAt"),
+            )
+            for job in raw_jobs
+        ]
+    else:
+        raise JobSourceError("This job-board provider is not supported.")
+    return [job for job in jobs if job["title"]], True

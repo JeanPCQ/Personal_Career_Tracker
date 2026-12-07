@@ -24,9 +24,12 @@ import uuid
 import webbrowser
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from flask import Flask, g, jsonify, redirect, render_template, request, send_file, url_for
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
+
+from job_sources import JobSourceError, PROVIDER_LABELS, fetch_jobs, parse_board_url
 
 # ==============================================================================
 # SETTINGS
@@ -78,6 +81,28 @@ STATUSES = ["Applied", "Interviewing", "Negotiating", "Offer",
 CLOSED_STATUSES = ["Accepted", "Rejected", "Ghosted", "Withdrawn"]   # no follow-up reminders
 ATTACHMENT_KINDS = {"resume": "Resume", "cover_letter": "Cover letter"}
 
+DEFAULT_JOB_HUNT_TITLE_TERMS = (
+    "Analyst", "SQL", "Database", "Power BI", "Engineer",
+    "Supply Chain", "Buyer", "Planner", "Purchasing",
+)
+DEFAULT_JOB_HUNT_LOCATIONS = ("New Jersey", "Remote")
+JOB_HUNT_TITLE_ALIASES = {
+    "analyst": re.compile(r"\banalysts?\b", re.I),
+    "sql": re.compile(r"\bsql\b", re.I),
+    "database": re.compile(r"\bdatabases?\b", re.I),
+    "power bi": re.compile(r"\bpower[\s-]*bi\b", re.I),
+    "engineer": re.compile(r"\bengineer(?:s|ing)?\b", re.I),
+    "supply chain": re.compile(r"\bsupply[\s-]+chain\b", re.I),
+    "buyer": re.compile(r"\bbuyers?\b", re.I),
+    "planner": re.compile(r"\bplanners?\b", re.I),
+    "purchasing": re.compile(r"\bpurchas(?:e|ing|er|ers)\b", re.I),
+}
+JOB_HUNT_LOCATION_ALIASES = {
+    "new jersey": re.compile(
+        r"\bnew[\s-]+jersey\b|(?<![a-z])n\.?\s*j\.?(?![a-z])", re.I
+    ),
+}
+
 APP_FIELDS = {
     "company": "Company", "title": "Job title", "status": "Status",
     "location": "Location", "salary": "Salary", "job_url": "Job link",
@@ -86,6 +111,67 @@ APP_FIELDS = {
 }
 DATE_FIELDS = {"post_date", "applied_date", "follow_up_date"}
 CONTACT_FIELDS = ["name", "role", "email", "phone", "linkedin", "notes"]
+
+
+def job_hunt_criteria_data(conn: sqlite3.Connection) -> dict:
+    row = conn.execute(
+        "SELECT title_terms, locations FROM job_hunt_criteria WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        raise sqlite3.DatabaseError("Job Hunting criteria have not been initialized.")
+    return {"title_terms": json.loads(row[0]), "locations": json.loads(row[1])}
+
+
+def _criterion_matches(value: str, term: str, aliases: dict) -> bool:
+    value = value or ""
+    alias = aliases.get(term.casefold())
+    if alias:
+        return alias.search(value) is not None
+    parts = term.split()
+    if not parts:
+        return False
+    pattern = r"(?<!\w)" + r"\s+".join(re.escape(part) for part in parts) + r"(?!\w)"
+    return re.search(pattern, value, re.I) is not None
+
+
+def job_hunt_matches_criteria(
+    title: str, location: str, criteria: Optional[dict] = None
+) -> bool:
+    if criteria is None:
+        criteria = {
+            "title_terms": DEFAULT_JOB_HUNT_TITLE_TERMS,
+            "locations": DEFAULT_JOB_HUNT_LOCATIONS,
+        }
+    return (
+        any(_criterion_matches(title, term, JOB_HUNT_TITLE_ALIASES)
+            for term in criteria["title_terms"])
+        and any(_criterion_matches(location, term, JOB_HUNT_LOCATION_ALIASES)
+                for term in criteria["locations"])
+    )
+
+
+def delete_nonmatching_job_hunt_jobs(
+    conn: sqlite3.Connection,
+    source_id: Optional[int] = None,
+    criteria: Optional[dict] = None,
+) -> int:
+    if criteria is None:
+        criteria = job_hunt_criteria_data(conn)
+    if source_id is None:
+        rows = conn.execute("SELECT id, title, location FROM job_hunt_jobs").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, title, location FROM job_hunt_jobs WHERE source_id = ?",
+            (source_id,),
+        ).fetchall()
+    ids = [
+        (row[0],) for row in rows
+        if not job_hunt_matches_criteria(row[1], row[2], criteria)
+    ]
+    if ids:
+        conn.executemany("DELETE FROM job_hunt_jobs WHERE id = ?", ids)
+    return len(ids)
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS applications (
@@ -103,6 +189,44 @@ CREATE TABLE IF NOT EXISTS applications (
     notes           TEXT NOT NULL DEFAULT '',             -- migrated to logs on database initialization
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_hunt_criteria (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    title_terms     TEXT NOT NULL,
+    locations       TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS job_hunt_sources (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL,
+    provider        TEXT NOT NULL CHECK (provider IN ('greenhouse', 'lever', 'ashby', 'workday')),
+    board_key       TEXT NOT NULL,
+    source_url      TEXT NOT NULL,
+    config_json     TEXT NOT NULL DEFAULT '{}',
+    active          INTEGER NOT NULL DEFAULT 1,
+    last_checked_at TEXT,
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    UNIQUE (provider, board_key)
+);
+
+CREATE TABLE IF NOT EXISTS job_hunt_jobs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id           INTEGER REFERENCES job_hunt_sources(id) ON DELETE SET NULL,
+    external_id         TEXT NOT NULL,
+    provider            TEXT NOT NULL,
+    company             TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    location            TEXT NOT NULL DEFAULT '',
+    post_date           TEXT,
+    job_url             TEXT NOT NULL DEFAULT '',
+    first_seen_at       TEXT NOT NULL,
+    last_seen_at        TEXT NOT NULL,
+    is_open             INTEGER NOT NULL DEFAULT 1,
+    application_id      INTEGER REFERENCES applications(id) ON DELETE SET NULL,
+    UNIQUE (source_id, external_id)
 );
 
 CREATE TABLE IF NOT EXISTS contacts (
@@ -140,6 +264,7 @@ CREATE TABLE IF NOT EXISTS attachments (
 
 CREATE INDEX IF NOT EXISTS idx_contacts_application ON contacts(application_id);
 CREATE INDEX IF NOT EXISTS idx_logs_application ON logs(application_id, log_date, id);
+CREATE INDEX IF NOT EXISTS idx_job_hunt_openings ON job_hunt_jobs(is_open, post_date);
 """
 
 app = Flask(__name__)
@@ -194,6 +319,12 @@ def init_db(data_dir: Optional[Path] = None) -> None:
     (data_dir / "files").mkdir(parents=True, exist_ok=True, mode=0o700)
     with sqlite3.connect(data_dir / "jobs.db") as conn:
         conn.executescript(SCHEMA)
+        conn.execute(
+            """INSERT OR IGNORE INTO job_hunt_criteria
+               (id, title_terms, locations, updated_at) VALUES (1, ?, ?, ?)""",
+            (json.dumps(DEFAULT_JOB_HUNT_TITLE_TERMS),
+             json.dumps(DEFAULT_JOB_HUNT_LOCATIONS), now()),
+        )
         legacy_notes = conn.execute(
             "SELECT id, status, notes FROM applications WHERE trim(notes) <> ''"
         ).fetchall()
@@ -210,6 +341,15 @@ def init_db(data_dir: Optional[Path] = None) -> None:
             conn.executemany(
                 "UPDATE applications SET notes = '' WHERE id = ?",
                 [(app_id,) for app_id, _, _ in legacy_notes],
+            )
+        criteria = job_hunt_criteria_data(conn)
+        discarded = delete_nonmatching_job_hunt_jobs(conn, criteria=criteria)
+        if discarded:
+            conn.commit()
+            conn.execute("VACUUM")
+            app.logger.info(
+                "Discarded %d Job Hunting postings outside the title/location criteria",
+                discarded,
             )
 
 
@@ -454,6 +594,297 @@ def api_meta():
         "closed_statuses": CLOSED_STATUSES,
         "attachment_kinds": ATTACHMENT_KINDS,
         "max_pdf_mb": MAX_PDF_MB,
+    })
+
+
+# ==============================================================================
+# ROUTES: job hunting
+# ==============================================================================
+
+def parse_job_hunt_criteria_field(value, label: str) -> list[str]:
+    if not isinstance(value, str):
+        raise ApiError(f"Enter {label} as comma- or line-separated values.")
+    if len(value) > 10000:
+        raise ApiError(f"{label.capitalize()} must be 10,000 characters or fewer.")
+    values = []
+    seen = set()
+    for item in re.split(r"[,;\n]+", value):
+        term = item.strip()
+        if not term:
+            continue
+        if len(term) > 80:
+            raise ApiError(f"Each {label} entry must be 80 characters or fewer.")
+        key = term.casefold()
+        if key not in seen:
+            values.append(term)
+            seen.add(key)
+    if not values:
+        raise ApiError(f"Enter at least one {label} entry.")
+    if len(values) > 100:
+        raise ApiError(f"Enter no more than 100 {label} entries.")
+    return values
+
+
+@app.get("/api/job-hunting/criteria")
+def get_job_hunt_criteria():
+    return jsonify(job_hunt_criteria_data(db()))
+
+
+@app.put("/api/job-hunting/criteria")
+def update_job_hunt_criteria():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError("Criteria must be sent as an object.")
+    criteria = {
+        "title_terms": parse_job_hunt_criteria_field(body.get("title_terms"), "title terms"),
+        "locations": parse_job_hunt_criteria_field(body.get("locations"), "locations"),
+    }
+    conn = db()
+    conn.execute(
+        """UPDATE job_hunt_criteria
+           SET title_terms = ?, locations = ?, updated_at = ?
+           WHERE id = 1""",
+        (json.dumps(criteria["title_terms"]), json.dumps(criteria["locations"]), now()),
+    )
+    discarded = delete_nonmatching_job_hunt_jobs(conn, criteria=criteria)
+    conn.commit()
+    return jsonify({**criteria, "discarded": discarded})
+
+
+def job_hunt_source_data(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "provider": row["provider"],
+        "provider_label": PROVIDER_LABELS[row["provider"]],
+        "source_url": row["source_url"],
+        "last_checked_at": row["last_checked_at"],
+        "last_error": row["last_error"],
+    }
+
+
+def job_hunt_job_data(row: sqlite3.Row) -> dict:
+    data = dict(row)
+    data["source"] = PROVIDER_LABELS.get(data["provider"], "Manual")
+    data["status"] = data.get("application_status") or ("Open" if data["is_open"] else "Closed")
+    return data
+
+
+@app.get("/api/job-hunting/sources")
+def list_job_hunt_sources():
+    rows = db().execute(
+        "SELECT * FROM job_hunt_sources WHERE active = 1 ORDER BY name COLLATE NOCASE"
+    ).fetchall()
+    return jsonify([job_hunt_source_data(row) for row in rows])
+
+
+@app.post("/api/job-hunting/sources")
+def add_job_hunt_source():
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        raise ApiError("A company source must be an object.")
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise ApiError("Enter the company name.")
+    if len(name) > 160:
+        raise ApiError("Company names must be 160 characters or fewer.")
+    try:
+        board = parse_board_url(str(body.get("source_url") or ""))
+    except JobSourceError as err:
+        raise ApiError(str(err)) from err
+
+    conn = db()
+    existing = conn.execute(
+        "SELECT id FROM job_hunt_sources WHERE provider = ? AND board_key = ?",
+        (board["provider"], board["board_key"]),
+    ).fetchone()
+    stamp = now()
+    if existing:
+        conn.execute(
+            """UPDATE job_hunt_sources
+               SET name = ?, source_url = ?, config_json = ?, active = 1, last_error = ''
+               WHERE id = ?""",
+            (name, board["source_url"], json.dumps(board["config"]), existing["id"]),
+        )
+        source_id = existing["id"]
+    else:
+        cur = conn.execute(
+            """INSERT INTO job_hunt_sources
+               (name, provider, board_key, source_url, config_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (name, board["provider"], board["board_key"], board["source_url"],
+             json.dumps(board["config"]), stamp),
+        )
+        source_id = cur.lastrowid
+    conn.commit()
+    row = conn.execute("SELECT * FROM job_hunt_sources WHERE id = ?", (source_id,)).fetchone()
+    return jsonify(job_hunt_source_data(row)), 201
+
+
+@app.delete("/api/job-hunting/sources/<int:source_id>")
+def remove_job_hunt_source(source_id: int):
+    conn = db()
+    row = conn.execute(
+        "SELECT id FROM job_hunt_sources WHERE id = ? AND active = 1", (source_id,)
+    ).fetchone()
+    if row is None:
+        raise ApiError("That job source doesn't exist.", 404)
+    conn.execute(
+        "UPDATE job_hunt_sources SET active = 0 WHERE id = ?", (source_id,)
+    )
+    conn.execute(
+        "UPDATE job_hunt_jobs SET is_open = 0 WHERE source_id = ? AND application_id IS NULL",
+        (source_id,),
+    )
+    conn.commit()
+    return jsonify({"removed": source_id})
+
+
+@app.post("/api/job-hunting/sources/<int:source_id>/refresh")
+def refresh_job_hunt_source(source_id: int):
+    conn = db()
+    row = conn.execute(
+        "SELECT * FROM job_hunt_sources WHERE id = ? AND active = 1", (source_id,)
+    ).fetchone()
+    if row is None:
+        raise ApiError("That job source doesn't exist.", 404)
+    source = dict(row)
+    source["config"] = json.loads(source.pop("config_json") or "{}")
+    try:
+        jobs, complete = fetch_jobs(source)
+    except JobSourceError as err:
+        conn.execute(
+            "UPDATE job_hunt_sources SET last_checked_at = ?, last_error = ? WHERE id = ?",
+            (now(), str(err), source_id),
+        )
+        conn.commit()
+        raise ApiError(str(err), 502) from err
+
+    stamp = now()
+    added = 0
+    matching_jobs = []
+    discarded = 0
+    criteria = job_hunt_criteria_data(conn)
+    for job in jobs:
+        if job_hunt_matches_criteria(job["title"], job["location"], criteria):
+            matching_jobs.append(job)
+        else:
+            discarded += 1
+            conn.execute(
+                "DELETE FROM job_hunt_jobs WHERE source_id = ? AND external_id = ?",
+                (source_id, job["external_id"]),
+            )
+
+    for job in matching_jobs:
+        existing = conn.execute(
+            "SELECT id, application_id FROM job_hunt_jobs WHERE source_id = ? AND external_id = ?",
+            (source_id, job["external_id"]),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """UPDATE job_hunt_jobs
+                   SET company = ?, title = ?, location = ?, post_date = ?, job_url = ?,
+                       last_seen_at = ?, is_open = ?
+                   WHERE id = ?""",
+                (job["company"], job["title"], job["location"], job["post_date"],
+                 job["job_url"], stamp, int(existing["application_id"] is None), existing["id"]),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO job_hunt_jobs
+                   (source_id, external_id, provider, company, title, location, post_date,
+                    job_url, first_seen_at, last_seen_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (source_id, job["external_id"], job["provider"], job["company"], job["title"],
+                 job["location"], job["post_date"], job["job_url"], stamp, stamp),
+            )
+            added += 1
+    discarded += delete_nonmatching_job_hunt_jobs(conn, source_id, criteria)
+    if complete:
+        conn.execute(
+            """UPDATE job_hunt_jobs SET is_open = 0
+               WHERE source_id = ? AND last_seen_at < ? AND application_id IS NULL""",
+            (source_id, stamp),
+        )
+    conn.execute(
+        "UPDATE job_hunt_sources SET last_checked_at = ?, last_error = '' WHERE id = ?",
+        (stamp, source_id),
+    )
+    conn.commit()
+    return jsonify({
+        "source_id": source_id,
+        "found": len(matching_jobs),
+        "new": added,
+        "discarded": discarded,
+        "complete": complete,
+    })
+
+
+@app.get("/api/job-hunting/jobs")
+def list_job_hunt_jobs():
+    rows = db().execute("""
+        SELECT j.*
+             , a.status AS application_status
+        FROM job_hunt_jobs j
+        LEFT JOIN job_hunt_sources s ON s.id = j.source_id
+        LEFT JOIN applications a ON a.id = j.application_id
+        WHERE (j.is_open = 1 AND (j.source_id IS NULL OR s.active = 1))
+           OR j.application_id IS NOT NULL
+        ORDER BY j.post_date IS NULL, j.post_date DESC, j.first_seen_at DESC, j.id DESC
+    """).fetchall()
+    return jsonify([job_hunt_job_data(row) for row in rows])
+
+
+@app.post("/api/job-hunting/jobs/<int:job_id>/apply")
+def apply_to_job_hunt_job(job_id: int):
+    conn = db()
+    job = conn.execute("SELECT * FROM job_hunt_jobs WHERE id = ?", (job_id,)).fetchone()
+    if job is None:
+        raise ApiError("That opening is no longer available in Job Hunting.", 404)
+    if job["application_id"] is not None:
+        return jsonify({
+            "application": application_detail(job["application_id"]),
+            "created": False,
+        })
+    if not job["is_open"]:
+        raise ApiError("That opening is no longer available in Job Hunting.", 409)
+
+    today = dt.date.today().isoformat()
+    stamp = now()
+    source_name = PROVIDER_LABELS.get(job["provider"], "Manual entry")
+    log_notes = f"Applied via Job Hunting ({source_name})."
+    existing = None
+    if job["job_url"]:
+        existing = conn.execute(
+            "SELECT * FROM applications WHERE lower(job_url) = lower(?) ORDER BY id LIMIT 1",
+            (job["job_url"],),
+        ).fetchone()
+    if existing:
+        application_id = existing["id"]
+    else:
+        cur = conn.execute(
+            """INSERT INTO applications
+               (company, title, status, location, job_url, post_date, applied_date,
+                description, notes, created_at, updated_at)
+               VALUES (?, ?, 'Applied', ?, ?, ?, ?, '', '', ?, ?)""",
+            (job["company"], job["title"], job["location"], job["job_url"],
+             job["post_date"], today, stamp, stamp),
+        )
+        application_id = cur.lastrowid
+        conn.execute(
+            """INSERT INTO logs
+               (application_id, log_date, status, notes, created_at, updated_at)
+               VALUES (?, ?, 'Applied', ?, ?, ?)""",
+            (application_id, today, log_notes, stamp, stamp),
+        )
+    conn.execute(
+        "UPDATE job_hunt_jobs SET is_open = 0, application_id = ? WHERE id = ?",
+        (application_id, job_id),
+    )
+    conn.commit()
+    return jsonify({
+        "application": application_detail(application_id),
+        "created": existing is None,
     })
 
 

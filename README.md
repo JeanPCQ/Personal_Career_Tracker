@@ -1,6 +1,7 @@
 # Job Tracker
 
-Track job applications on your own computer. Nothing leaves your machine.
+Track job applications on your own computer. Your tracker data stays local;
+Job Hunting contacts public career-board feeds when you add a board or refresh it.
 
 ## Run
 
@@ -27,6 +28,23 @@ folder is ignored by Git as a safeguard for local data.
 ## Using it
 
 - The table is the home screen. Change a status right in the table.
+- Use the Job Tracking / Job Hunting tabs to switch sections; the search box
+  follows the active section. Track company boards hosted by Greenhouse, Lever,
+  Ashby or Workday, then refresh openings on demand. Job Hunting follows
+  openings available on those boards; if you find another job and apply, add
+  that application in Job Tracking. Each listing has a stable Job Hunting ID.
+  Marking it applied links it to the application record, adds a dated log
+  entry, and keeps the listing visible with its application status. Both
+  sections have the same configurable graph.
+- Job Hunting starts with title terms Analyst, SQL, Database, Power BI, Engineer,
+  Supply Chain, Buyer, Planner, or Purchasing, and locations New Jersey or
+  Remote. Use **Edit Criteria** to change either list; any title term and any
+  location term must match. Your criteria are saved in the JobTracker data
+  folder. Other postings are discarded from Job Hunting; associated Job
+  Tracking applications are not deleted.
+- Job Hunting needs a company's hosted careers-board URL; it does not search
+  every employer globally. LinkedIn and BioSpace openings are not imported.
+  Workday's public feed is undocumented and may be rate-limited.
 - The chips above the table filter by status; every column also has a funnel filter.
 - Click an ID (like #014) to open the pop-up: Job info, Job description,
   Contacts, Log, PDF attachments. Log entries capture their date and status
@@ -55,3 +73,4 @@ folder is ignored by Git as a safeguard for local data.
     static/charts.css      Graph styles and the drag handle
     static/layout.js       Drag handle under the Graph
     static/chart.umd.min.js  Chart.js 4.4.1, kept locally so it works offline
+    job_sources.py         Public career-board feed adapters

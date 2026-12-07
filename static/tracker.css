@@ -74,15 +74,33 @@
   background: var(--surface);
   border-bottom: 1px solid var(--rule);
 }
-.brand {
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+.section-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
   white-space: nowrap;
 }
+.section-tabs button {
+  padding: 6px 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.section-tabs button[aria-current="page"] {
+  border-bottom-color: var(--accent);
+  color: var(--ink);
+  font-weight: 600;
+}
+.section-tabs span { color: var(--rule); }
+.section-tabs button:hover { color: var(--ink); }
 .search {
   position: relative;
   flex: 1;
+  min-width: 220px;
   max-width: 460px;
 }
 .search input {
@@ -99,6 +117,20 @@
   top: 8px;
   color: var(--muted);
 }
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.topbar-actions[hidden] { display: none; }
+#job-hunt-actions { margin-left: auto; }
+#job-hunt-actions .btn {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+#job-hunt-actions .btn:hover:not(:disabled) { background: var(--accent-hover); }
 .topbar #add-btn { margin-left: auto; }
 
 .main {
@@ -108,6 +140,8 @@
   min-height: 0;
   padding: 16px 24px;
 }
+
+#tracker-view[hidden], #job-hunting-view[hidden] { display: none; }
 
 .section-title { font-weight: 600; }
 
@@ -178,6 +212,85 @@
 }
 .job-link:hover { background: var(--hover); color: var(--accent-hover); }
 .job-link-empty { color: var(--muted); }
+
+.job-hunt-criteria, .job-hunt-feedback {
+  margin: 0;
+  color: var(--muted);
+}
+.job-hunt-criteria { flex: 0 0 100%; font-size: 12px; line-height: 1.5; }
+.job-hunt-feedback { font-size: 13px; }
+.job-hunt-feedback.error { color: var(--danger); }
+.source-panel {
+  flex: none;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.source-panel > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 6px 12px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 13px;
+}
+.source-panel > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform .12s ease;
+  flex: none;
+}
+.source-panel[open] > summary::before { transform: rotate(45deg); }
+.source-panel > summary::-webkit-details-marker { display: none; }
+.source-list { display: grid; border-top: 1px solid var(--rule-soft); }
+.source-entry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.source-entry:last-child { border-bottom: 0; }
+.source-entry-info { flex: 1; min-width: 0; }
+.source-entry-name { font-weight: 500; }
+.source-entry-meta, .source-entry-error { display: block; font-size: 12px; color: var(--muted); }
+.source-entry-error { color: var(--danger); overflow-wrap: anywhere; }
+.source-entry-actions { display: flex; gap: 6px; flex: none; }
+#job-hunting-graph-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#job-hunt-grid .col-job-id {
+  color: var(--muted);
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.job-hunt-status {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.job-hunt-status.is-applied {
+  background: var(--hover);
+  color: var(--accent);
+}
+#job-hunt-grid td.col-title { max-width: 340px; }
+#job-hunt-grid .hunt-job-link { white-space: nowrap; }
+.job-hunt-empty-message { color: var(--muted); }
+
 .id-link {
   padding: 2px 6px;
   margin: -2px -6px;
@@ -530,6 +643,10 @@ dialog.modal[open] { animation: pop .14s ease-out; }
   .setup-card { padding: 22px; }
   .topbar { flex-wrap: wrap; gap: 10px; padding: 10px 16px; }
   .search { order: 3; flex-basis: 100%; max-width: none; }
+  .topbar-actions { order: 4; flex-basis: 100%; justify-content: flex-end; }
+  .topbar #add-btn { order: 4; margin-left: auto; }
+  .source-entry { flex-wrap: wrap; }
+  .source-entry-actions { margin-left: auto; }
   .main { padding: 12px 16px; overflow: auto; }
   .app { height: auto; min-height: 100vh; }
   .grid-wrap { min-height: 50vh; }

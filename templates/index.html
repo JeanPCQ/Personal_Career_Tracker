@@ -24,16 +24,25 @@
 <div id="app" class="app">
 
   <header class="topbar">
-    <div class="brand">Job Tracker</div>
+    <nav id="section-tabs" class="section-tabs" aria-label="App section">
+      <button type="button" data-view="tracking" aria-current="page">Job Tracking</button>
+      <span aria-hidden="true">|</span>
+      <button type="button" data-view="hunting">Job Hunting</button>
+    </nav>
     <div class="search">
-      <label for="search" class="visually-hidden">Search applications</label>
+      <label id="search-label" for="search" class="visually-hidden">Search applications</label>
       <input id="search" type="search" placeholder="Search company, title, contacts, logs" autocomplete="off">
       <kbd class="search-key" aria-hidden="true">/</kbd>
+    </div>
+    <div id="job-hunt-actions" class="topbar-actions" hidden>
+      <button id="edit-job-hunt-criteria" type="button" class="btn btn-primary">Edit Criteria</button>
+      <button id="add-job-source" type="button" class="btn btn-primary">Track a company</button>
+      <button id="refresh-job-sources" type="button" class="btn btn-primary">Refresh Openings</button>
     </div>
     <button id="add-btn" type="button" class="btn btn-primary">Add application</button>
   </header>
 
-  <main class="main">
+  <main id="tracker-view" class="main">
     <nav id="status-chips" class="status-chips" aria-label="Show applications by status"></nav>
 
     <details id="graph-panel" class="graph-panel">
@@ -78,6 +87,48 @@
           <p class="empty-title">No applications yet</p>
           <p>Add the first job you applied to, and it shows up here.</p>
           <button type="button" class="btn btn-primary" data-action="add">Add application</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <main id="job-hunting-view" class="main job-hunting-view" hidden>
+    <section class="results" aria-live="polite">
+      <div class="table-head">
+        <h2 class="table-title">Job Hunting</h2>
+        <div class="results-bar">
+          <div class="stats"><strong id="job-hunt-count">0 openings</strong></div>
+        </div>
+        <p id="job-hunt-criteria-summary" class="job-hunt-criteria"></p>
+        <p id="job-hunt-feedback" class="job-hunt-feedback" role="status" hidden></p>
+      </div>
+
+      <details id="job-hunt-source-panel" class="source-panel">
+        <summary>
+          <span class="section-title">Tracked company boards</span>
+          <span id="job-hunt-source-count" class="muted">0 companies</span>
+        </summary>
+        <div id="job-hunt-sources" class="source-list"></div>
+      </details>
+
+      <details id="job-hunting-graph" class="graph-panel" open>
+        <summary>
+          <span class="section-title">Openings graph</span>
+          <span id="job-hunting-graph-summary" class="muted">Add or refresh openings to chart them</span>
+        </summary>
+        <div id="job-hunting-graph-body" class="graph-body"></div>
+      </details>
+      <div class="splitter" data-resize="jobHuntingGraph" role="separator" aria-orientation="horizontal"
+           aria-label="Resize the Openings graph section" tabindex="0" title="Drag to resize. Double-click to reset."></div>
+
+      <div id="job-hunt-grid-wrap" class="grid-wrap">
+        <table id="job-hunt-grid" class="grid"></table>
+      </div>
+      <div id="job-hunt-empty" class="results-empty" hidden>
+        <div>
+          <p class="empty-title">No matching openings found</p>
+          <p>Track or refresh a supported company board. If you apply to another role, add it in Job Tracking.</p>
+          <button type="button" class="btn btn-primary" data-action="add-job-source">Track a company</button>
         </div>
       </div>
     </section>
@@ -128,6 +179,60 @@
       <div class="foot-buttons">
         <button type="button" class="btn btn-quiet" data-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Add application</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Track a company careers board -->
+<dialog id="job-source-dialog" class="modal modal-small" aria-labelledby="job-source-title">
+  <form id="job-source-form" class="modal-inner" method="dialog" novalidate>
+    <header class="modal-head">
+      <h2 id="job-source-title">Track a company</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close">&times;</button>
+    </header>
+    <div class="modal-body form-grid">
+      <label class="field span-2">Company <input name="name" required autocomplete="off"></label>
+      <label class="field span-2">Hosted careers-board URL
+        <input name="source_url" type="url" required placeholder="https://boards.greenhouse.io/company" autocomplete="url">
+      </label>
+      <p class="field-hint span-2">Supported boards: Greenhouse, Lever, Ashby, and Workday. Add the company’s hosted board URL, not a general search page.</p>
+      <p id="job-source-error" class="form-error span-2" role="alert"></p>
+    </div>
+    <footer class="modal-foot">
+      <span class="muted">Adding checks this board; later refreshes are manual.</span>
+      <div class="foot-buttons">
+        <button type="button" class="btn btn-quiet" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Track company</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Edit Job Hunting filters -->
+<dialog id="job-hunt-criteria-dialog" class="modal modal-small" aria-labelledby="job-hunt-criteria-title">
+  <form id="job-hunt-criteria-form" class="modal-inner" method="dialog" novalidate>
+    <header class="modal-head">
+      <h2 id="job-hunt-criteria-title">Edit Criteria</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close">&times;</button>
+    </header>
+    <div class="modal-body form-grid">
+      <label class="field span-2">Job-title keywords
+        <textarea name="title_terms" class="add-text" rows="4" required></textarea>
+      </label>
+      <p class="field-hint span-2">Separate entries with commas or new lines. A title matching any keyword is kept.</p>
+      <label class="field span-2">Allowed locations
+        <textarea name="locations" class="add-text" rows="3" required></textarea>
+      </label>
+      <p class="field-hint span-2">A posting must match at least one title keyword and one location.</p>
+      <p class="notice span-2">Saving removes Job Hunting listings that do not match. Linked applications in Job Tracking are kept. Refresh company boards after saving to find new matches.</p>
+      <p id="job-hunt-criteria-error" class="form-error span-2" role="alert"></p>
+    </div>
+    <footer class="modal-foot">
+      <span class="muted">Criteria are saved in your JobTracker data.</span>
+      <div class="foot-buttons">
+        <button type="button" class="btn btn-quiet" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Criteria</button>
       </div>
     </footer>
   </form>

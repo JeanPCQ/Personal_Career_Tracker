@@ -8,15 +8,23 @@
   "use strict";
 
   const STORE = "sqlx.layout";
-  const MIN = { query: 60, graph: 220 };      // smallest a section body can get
+  const MIN = { query: 60, graph: 220, jobHuntingGraph: 220 }; // smallest a section body can get
   const MIN_TABLE = 140;                      // the table always keeps this much
 
   const sections = {
     query: { panel: document.getElementById("sql-panel"), body: () => document.querySelector("#sql-panel .sql-body") },
-    graph: { panel: document.getElementById("graph-panel"), body: () => document.getElementById("graph-body") },
+    graph: {
+      panel: document.getElementById("graph-panel"),
+      body: () => document.getElementById("graph-body"),
+      results: () => document.querySelector("#tracker-view .results"),
+    },
+    jobHuntingGraph: {
+      panel: document.getElementById("job-hunting-graph"),
+      body: () => document.getElementById("job-hunting-graph-body"),
+      results: () => document.querySelector("#job-hunting-view .results"),
+    },
   };
   for (const name of Object.keys(sections)) if (!sections[name].panel) delete sections[name];
-  const results = document.querySelector(".results");
 
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(STORE) || "{}"); } catch { saved = {}; }
@@ -56,7 +64,7 @@
   // ---- dragging
   function maxFor(name) {
     const current = sections[name].body().getBoundingClientRect().height;
-    const spare = results.getBoundingClientRect().height - MIN_TABLE;
+    const spare = sections[name].results().getBoundingClientRect().height - MIN_TABLE;
     return Math.max(MIN[name], current + Math.max(0, spare));
   }
 
