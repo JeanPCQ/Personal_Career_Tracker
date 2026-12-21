@@ -289,6 +289,7 @@
 }
 #job-hunt-grid td.col-title { max-width: 340px; }
 #job-hunt-grid .hunt-job-link { white-space: nowrap; }
+.job-hunt-action-buttons { display: flex; gap: 6px; }
 .job-hunt-empty-message { color: var(--muted); }
 
 .id-link {

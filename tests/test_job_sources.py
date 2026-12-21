@@ -1,7 +1,9 @@
 import unittest
-from unittest.mock import patch
+from email.message import Message
+from unittest.mock import call, patch
 
 import job_sources
+from urllib.error import HTTPError
 
 
 class JobSourceTests(unittest.TestCase):
@@ -96,13 +98,60 @@ class JobSourceTests(unittest.TestCase):
             }],
         }
 
-        with patch.object(job_sources, "_request_json", return_value=response):
-            jobs, complete = job_sources.fetch_jobs(source)
+        with patch.object(job_sources, "_request_json", return_value=response) as request_json:
+            jobs, complete = job_sources.fetch_jobs(source, search_text="Analyst")
 
         self.assertTrue(complete)
         self.assertEqual(jobs[0]["title"], "Analyst")
         self.assertEqual(jobs[0]["provider"], "workday")
         self.assertIsNone(jobs[0]["post_date"])
+        self.assertEqual(request_json.call_args.args[1]["searchText"], "Analyst")
+
+    def test_workday_waits_two_seconds_between_result_pages(self):
+        source = job_sources.parse_board_url(
+            "https://acme.wd5.myworkdayjobs.com/en-US/External"
+        )
+        source.update(name="Acme")
+        first_page = {
+            "total": 21,
+            "jobPostings": [{
+                "id": f"R{index}",
+                "title": f"Analyst {index}",
+                "locationsText": "Remote",
+                "externalPath": f"/job/analyst/R{index}",
+            } for index in range(20)],
+        }
+        second_page = {
+            "total": 21,
+            "jobPostings": [{
+                "id": "R20",
+                "title": "Analyst 20",
+                "locationsText": "Remote",
+                "externalPath": "/job/analyst/R20",
+            }],
+        }
+
+        with patch.object(
+            job_sources, "_request_json", side_effect=[first_page, second_page]
+        ), patch.object(job_sources.time, "sleep") as sleep:
+            jobs, complete = job_sources.fetch_jobs(source)
+
+        self.assertTrue(complete)
+        self.assertEqual(len(jobs), 21)
+        sleep.assert_has_calls([call(2)])
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_rate_limit_error_uses_retry_after_header(self):
+        headers = Message()
+        headers["Retry-After"] = "120"
+        error = HTTPError("https://example.com/jobs", 429, "Too Many Requests", headers, None)
+
+        with patch.object(job_sources, "build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = error
+            with self.assertRaises(job_sources.JobSourceRateLimitError) as raised:
+                job_sources._request_json("https://example.com/jobs")
+
+        self.assertEqual(raised.exception.retry_after_seconds, 120)
 
     def test_rejects_non_https_and_unsupported_source_urls(self):
         for url in ("http://jobs.lever.co/acme", "https://example.com/careers"):

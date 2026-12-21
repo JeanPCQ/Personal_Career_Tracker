@@ -262,7 +262,9 @@ function renderJobHunt() {
   renderJobHuntSources();
   const criteria = jobHuntState.criteria;
   $("#job-hunt-criteria-summary").textContent = criteria
-    ? `Keeping titles matching any of: ${criteria.title_terms.join(", ")}; locations: ${criteria.locations.join(", ")}. Other postings are discarded.`
+    ? `Keeping titles matching any of: ${criteria.title_terms.join(", ")}; locations: ${criteria.locations.join(", ")}.` +
+      (criteria.workday_search_text ? ` Workday search: ${criteria.workday_search_text}.` : "") +
+      " Other postings are discarded."
     : "";
   const query = jobHuntState.query;
   const indexes = [];
@@ -285,10 +287,17 @@ function renderJobHunt() {
         type: "button", class: "btn btn-quiet btn-small",
         onclick: () => openDetail(job.application_id),
       }, `View ${idLabel(job.application_id)}`)
-      : el("button", {
-        type: "button", class: "btn btn-primary btn-small",
-        onclick: () => markJobApplied(job),
-      }, "Mark applied");
+      : el("div", { class: "job-hunt-action-buttons" },
+        el("button", {
+          type: "button", class: "btn btn-primary btn-small",
+          disabled: !job.job_url,
+          title: job.job_url ? "" : "No application portal link is available",
+          onclick: () => applyNowToJob(job),
+        }, "Apply Now"),
+        el("button", {
+          type: "button", class: "btn btn-primary btn-small",
+          onclick: () => openLinkExistingApplication(job),
+        }, "Link existing"));
     const source = job.job_url
       ? el("a", { class: "job-link", href: job.job_url, target: "_blank", rel: "noopener noreferrer" }, job.source)
       : job.source;
@@ -375,18 +384,81 @@ async function removeJobSource(source) {
   }
 }
 
-async function markJobApplied(job) {
+async function applyNowToJob(job) {
+  if (!job.job_url) {
+    toast("No application portal link is available for this opening.", true);
+    return;
+  }
+  window.open(job.job_url, "_blank", "noopener,noreferrer");
   try {
     const result = await api(`/api/job-hunting/jobs/${job.id}/apply`, { method: "POST" });
     upsertApp(result.application);
     await loadJobHunt();
     toast(result.created
-      ? `Added ${idLabel(result.application.id)} to Job Tracking with an application log`
-      : `Already in Job Tracking as ${idLabel(result.application.id)}; no duplicate created`);
+      ? `Added ${idLabel(result.application.id)} to Job Tracking as Applied`
+      : `Linked to ${idLabel(result.application.id)} in Job Tracking; no duplicate created`);
   } catch (e) {
     toast(e.message, true);
   }
 }
+
+const linkApplicationDialog = $("#link-application-dialog");
+const linkApplicationForm = $("#link-application-form");
+let jobToLink = null;
+
+function renderLinkApplicationOptions(query = "") {
+  const search = query.trim().toLowerCase();
+  const matches = state.apps.filter((application) =>
+    [idLabel(application.id), application.company, application.title, application.status]
+      .join(" ").toLowerCase().includes(search));
+  const select = linkApplicationForm.elements.application_id;
+  select.replaceChildren(
+    el("option", { value: "", disabled: true, selected: true },
+      matches.length ? "Select an application" : "No matching applications"),
+    ...matches.map((application) => el("option", { value: application.id },
+      `${idLabel(application.id)} · ${application.company} — ${application.title} · ${application.status}`)),
+  );
+}
+
+function openLinkExistingApplication(job) {
+  jobToLink = job;
+  linkApplicationForm.reset();
+  $("#link-application-error").textContent = "";
+  renderLinkApplicationOptions();
+  linkApplicationDialog.showModal();
+  linkApplicationForm.elements.search.focus();
+}
+
+linkApplicationForm.elements.search.addEventListener("input", (event) => {
+  renderLinkApplicationOptions(event.target.value);
+});
+
+linkApplicationForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const applicationId = Number(linkApplicationForm.elements.application_id.value);
+  if (!jobToLink || !applicationId) {
+    $("#link-application-error").textContent = "Choose an existing application.";
+    return;
+  }
+  const jobLabel = jobHuntIdLabel(jobToLink.id);
+  try {
+    const result = await api(`/api/job-hunting/jobs/${jobToLink.id}/link`, {
+      method: "POST",
+      body: { application_id: applicationId },
+    });
+    linkApplicationDialog.close();
+    jobToLink = null;
+    upsertApp(result.application);
+    await loadJobHunt();
+    toast(result.linked
+      ? `Linked ${jobLabel} to ${idLabel(result.application.id)}`
+      : `${jobLabel} is already linked to ${idLabel(result.application.id)}`);
+  } catch (err) {
+    $("#link-application-error").textContent = err.message;
+  }
+});
+
+closeOnBackdrop(linkApplicationDialog);
 
 function setActiveView(view) {
   const hunting = view === "hunting";
@@ -863,6 +935,7 @@ async function openJobHuntCriteria() {
     jobHuntState.criteria = criteria;
     jobHuntCriteriaForm.elements.title_terms.value = criteria.title_terms.join("\n");
     jobHuntCriteriaForm.elements.locations.value = criteria.locations.join("\n");
+    jobHuntCriteriaForm.elements.workday_search_text.value = criteria.workday_search_text || "";
     jobHuntCriteriaDialog.showModal();
     jobHuntCriteriaForm.elements.title_terms.focus();
   } catch (err) {
@@ -875,6 +948,7 @@ jobHuntCriteriaForm.addEventListener("submit", async (e) => {
   const body = {
     title_terms: jobHuntCriteriaForm.elements.title_terms.value,
     locations: jobHuntCriteriaForm.elements.locations.value,
+    workday_search_text: jobHuntCriteriaForm.elements.workday_search_text.value,
   };
   try {
     const result = await api("/api/job-hunting/criteria", { method: "PUT", body });

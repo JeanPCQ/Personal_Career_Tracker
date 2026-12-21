@@ -20,6 +20,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import uuid
 import webbrowser
 from pathlib import Path
@@ -29,7 +30,14 @@ from urllib.parse import urlsplit
 from flask import Flask, g, jsonify, redirect, render_template, request, send_file, url_for
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
-from job_sources import JobSourceError, PROVIDER_LABELS, fetch_jobs, parse_board_url
+from job_sources import (
+    JobSourceError,
+    JobSourceRateLimitError,
+    PROVIDER_LABELS,
+    RATE_LIMIT_FALLBACK_SECONDS,
+    fetch_jobs,
+    parse_board_url,
+)
 
 # ==============================================================================
 # SETTINGS
@@ -115,11 +123,16 @@ CONTACT_FIELDS = ["name", "role", "email", "phone", "linkedin", "notes"]
 
 def job_hunt_criteria_data(conn: sqlite3.Connection) -> dict:
     row = conn.execute(
-        "SELECT title_terms, locations FROM job_hunt_criteria WHERE id = 1"
+        """SELECT title_terms, locations, workday_search_text
+           FROM job_hunt_criteria WHERE id = 1"""
     ).fetchone()
     if row is None:
         raise sqlite3.DatabaseError("Job Hunting criteria have not been initialized.")
-    return {"title_terms": json.loads(row[0]), "locations": json.loads(row[1])}
+    return {
+        "title_terms": json.loads(row[0]),
+        "locations": json.loads(row[1]),
+        "workday_search_text": row[2],
+    }
 
 
 def _criterion_matches(value: str, term: str, aliases: dict) -> bool:
@@ -195,6 +208,7 @@ CREATE TABLE IF NOT EXISTS job_hunt_criteria (
     id              INTEGER PRIMARY KEY CHECK (id = 1),
     title_terms     TEXT NOT NULL,
     locations       TEXT NOT NULL,
+    workday_search_text TEXT NOT NULL DEFAULT '',
     updated_at      TEXT NOT NULL
 );
 
@@ -208,6 +222,7 @@ CREATE TABLE IF NOT EXISTS job_hunt_sources (
     active          INTEGER NOT NULL DEFAULT 1,
     last_checked_at TEXT,
     last_error      TEXT NOT NULL DEFAULT '',
+    rate_limited_until REAL,
     created_at      TEXT NOT NULL,
     UNIQUE (provider, board_key)
 );
@@ -319,6 +334,19 @@ def init_db(data_dir: Optional[Path] = None) -> None:
     (data_dir / "files").mkdir(parents=True, exist_ok=True, mode=0o700)
     with sqlite3.connect(data_dir / "jobs.db") as conn:
         conn.executescript(SCHEMA)
+        source_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(job_hunt_sources)")
+        }
+        if "rate_limited_until" not in source_columns:
+            conn.execute("ALTER TABLE job_hunt_sources ADD COLUMN rate_limited_until REAL")
+        criteria_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(job_hunt_criteria)")
+        }
+        if "workday_search_text" not in criteria_columns:
+            conn.execute(
+                """ALTER TABLE job_hunt_criteria
+                   ADD COLUMN workday_search_text TEXT NOT NULL DEFAULT ''"""
+            )
         conn.execute(
             """INSERT OR IGNORE INTO job_hunt_criteria
                (id, title_terms, locations, updated_at) VALUES (1, ?, ?, ?)""",
@@ -639,12 +667,17 @@ def update_job_hunt_criteria():
         "title_terms": parse_job_hunt_criteria_field(body.get("title_terms"), "title terms"),
         "locations": parse_job_hunt_criteria_field(body.get("locations"), "locations"),
     }
+    workday_search_text = str(body.get("workday_search_text") or "").strip()
+    if len(workday_search_text) > 120:
+        raise ApiError("Workday search text must be 120 characters or fewer.")
+    criteria["workday_search_text"] = workday_search_text
     conn = db()
     conn.execute(
         """UPDATE job_hunt_criteria
-           SET title_terms = ?, locations = ?, updated_at = ?
+           SET title_terms = ?, locations = ?, workday_search_text = ?, updated_at = ?
            WHERE id = 1""",
-        (json.dumps(criteria["title_terms"]), json.dumps(criteria["locations"]), now()),
+        (json.dumps(criteria["title_terms"]), json.dumps(criteria["locations"]),
+         criteria["workday_search_text"], now()),
     )
     discarded = delete_nonmatching_job_hunt_jobs(conn, criteria=criteria)
     conn.commit()
@@ -748,13 +781,44 @@ def refresh_job_hunt_source(source_id: int):
     ).fetchone()
     if row is None:
         raise ApiError("That job source doesn't exist.", 404)
+    if row["rate_limited_until"] is not None:
+        remaining = row["rate_limited_until"] - time.time()
+        if remaining > 0:
+            minutes = max(1, int((remaining + 59) // 60))
+            raise ApiError(
+                f"This board is cooling down after rate limiting. Try again in about "
+                f"{minutes} minute{'s' if minutes != 1 else ''}.",
+                429,
+            )
     source = dict(row)
     source["config"] = json.loads(source.pop("config_json") or "{}")
+    criteria = job_hunt_criteria_data(conn)
     try:
-        jobs, complete = fetch_jobs(source)
+        jobs, complete = fetch_jobs(source, search_text=criteria["workday_search_text"])
+    except JobSourceRateLimitError as err:
+        retry_after = (
+            err.retry_after_seconds
+            if err.retry_after_seconds is not None
+            else RATE_LIMIT_FALLBACK_SECONDS
+        )
+        conn.execute(
+            """UPDATE job_hunt_sources
+               SET last_checked_at = ?, last_error = ?, rate_limited_until = ?
+               WHERE id = ?""",
+            (now(), str(err), time.time() + retry_after, source_id),
+        )
+        conn.commit()
+        minutes = max(1, int((retry_after + 59) // 60))
+        raise ApiError(
+            f"{err} Refreshes for this board are paused for about "
+            f"{minutes} minute{'s' if minutes != 1 else ''}.",
+            502,
+        ) from err
     except JobSourceError as err:
         conn.execute(
-            "UPDATE job_hunt_sources SET last_checked_at = ?, last_error = ? WHERE id = ?",
+            """UPDATE job_hunt_sources
+               SET last_checked_at = ?, last_error = ?, rate_limited_until = NULL
+               WHERE id = ?""",
             (now(), str(err), source_id),
         )
         conn.commit()
@@ -764,7 +828,6 @@ def refresh_job_hunt_source(source_id: int):
     added = 0
     matching_jobs = []
     discarded = 0
-    criteria = job_hunt_criteria_data(conn)
     for job in jobs:
         if job_hunt_matches_criteria(job["title"], job["location"], criteria):
             matching_jobs.append(job)
@@ -807,7 +870,9 @@ def refresh_job_hunt_source(source_id: int):
             (source_id, stamp),
         )
     conn.execute(
-        "UPDATE job_hunt_sources SET last_checked_at = ?, last_error = '' WHERE id = ?",
+        """UPDATE job_hunt_sources
+           SET last_checked_at = ?, last_error = '', rate_limited_until = NULL
+           WHERE id = ?""",
         (stamp, source_id),
     )
     conn.commit()
@@ -885,6 +950,42 @@ def apply_to_job_hunt_job(job_id: int):
     return jsonify({
         "application": application_detail(application_id),
         "created": existing is None,
+    })
+
+
+@app.post("/api/job-hunting/jobs/<int:job_id>/link")
+def link_job_hunt_job(job_id: int):
+    body = request.get_json(silent=True) or {}
+    application_id = body.get("application_id") if isinstance(body, dict) else None
+    if isinstance(application_id, bool) or not isinstance(application_id, int):
+        raise ApiError("Choose an existing application.")
+
+    conn = db()
+    job = conn.execute("SELECT * FROM job_hunt_jobs WHERE id = ?", (job_id,)).fetchone()
+    if job is None:
+        raise ApiError("That opening is no longer available in Job Hunting.", 404)
+    if job["application_id"] is not None:
+        if job["application_id"] == application_id:
+            return jsonify({
+                "application": application_detail(application_id),
+                "linked": False,
+            })
+        raise ApiError("That opening is already linked to another application.", 409)
+    if not job["is_open"]:
+        raise ApiError("That opening is no longer available in Job Hunting.", 409)
+
+    get_application_row(application_id)
+    updated = conn.execute(
+        """UPDATE job_hunt_jobs SET is_open = 0, application_id = ?
+           WHERE id = ? AND application_id IS NULL AND is_open = 1""",
+        (application_id, job_id),
+    )
+    if updated.rowcount != 1:
+        raise ApiError("That opening was linked or closed by another action. Refresh Job Hunting.", 409)
+    conn.commit()
+    return jsonify({
+        "application": application_detail(application_id),
+        "linked": True,
     })
 
 

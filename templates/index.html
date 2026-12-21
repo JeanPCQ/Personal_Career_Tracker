@@ -221,6 +221,10 @@
         <textarea name="title_terms" class="add-text" rows="4" required></textarea>
       </label>
       <p class="field-hint span-2">Separate entries with commas or new lines. A title matching any keyword is kept.</p>
+      <label class="field span-2">Workday server-side search
+        <input name="workday_search_text" type="search" maxlength="120" placeholder="Optional, e.g. Analyst">
+      </label>
+      <p class="field-hint span-2">Used to narrow Workday results before downloading. Other board providers ignore this field.</p>
       <label class="field span-2">Allowed locations
         <textarea name="locations" class="add-text" rows="3" required></textarea>
       </label>
@@ -233,6 +237,33 @@
       <div class="foot-buttons">
         <button type="button" class="btn btn-quiet" data-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Save Criteria</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Link a Job Hunting opening to an existing application -->
+<dialog id="link-application-dialog" class="modal modal-small" aria-labelledby="link-application-title">
+  <form id="link-application-form" class="modal-inner" method="dialog" novalidate>
+    <header class="modal-head">
+      <h2 id="link-application-title">Link existing application</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close">&times;</button>
+    </header>
+    <div class="modal-body form-grid">
+      <label class="field span-2">Search applications
+        <input name="search" type="search" autocomplete="off" placeholder="Company, title, or tracking number">
+      </label>
+      <label class="field span-2">Application
+        <select name="application_id" required></select>
+      </label>
+      <p class="field-hint span-2">This links the opening without creating a new tracking number or changing the application’s status or history.</p>
+      <p id="link-application-error" class="form-error span-2" role="alert"></p>
+    </div>
+    <footer class="modal-foot">
+      <span class="muted">Choose an existing Job Tracking record.</span>
+      <div class="foot-buttons">
+        <button type="button" class="btn btn-quiet" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Link application</button>
       </div>
     </footer>
   </form>

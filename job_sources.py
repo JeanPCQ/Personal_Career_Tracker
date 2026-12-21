@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import json
 import re
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -27,10 +29,20 @@ _WORKDAY_LOCALE = re.compile(r"[a-z]{2}-[A-Z]{2}\Z", re.I)
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _WORKDAY_PAGE_SIZE = 20
 _WORKDAY_MAX_JOBS = 200
+_WORKDAY_PAGE_DELAY_SECONDS = 2
+RATE_LIMIT_FALLBACK_SECONDS = 15 * 60
 
 
 class JobSourceError(ValueError):
     """A board URL is unsupported or its public feed could not be read."""
+
+
+class JobSourceRateLimitError(JobSourceError):
+    """A public job board asked the client to pause requests."""
+
+    def __init__(self, message: str, retry_after_seconds: float | None = None):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -105,6 +117,21 @@ def parse_board_url(raw_url: str) -> dict:
     }
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=dt.timezone.utc)
+        return max(0.0, (retry_at - dt.datetime.now(dt.timezone.utc)).total_seconds())
+
+
 def _request_json(url: str, payload: dict | None = None) -> dict | list:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json", "User-Agent": "PersonalCareerTracker/1.0"}
@@ -116,7 +143,12 @@ def _request_json(url: str, payload: dict | None = None) -> dict | list:
             body = response.read(_MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
         if exc.code == 429:
-            raise JobSourceError("The job board is rate-limiting requests. Try again later.") from exc
+            raise JobSourceRateLimitError(
+                "The job board is rate-limiting requests. Try again later.",
+                _retry_after_seconds(
+                    exc.headers.get("Retry-After") if exc.headers else None
+                ),
+            ) from exc
         raise JobSourceError(f"The job board returned HTTP {exc.code}.") from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise JobSourceError(f"Could not reach the job board: {exc.reason if isinstance(exc, URLError) else exc}") from exc
@@ -180,7 +212,7 @@ def _normalized_job(
     }
 
 
-def _fetch_workday(source: dict) -> tuple[list[dict], bool]:
+def _fetch_workday(source: dict, search_text: str = "") -> tuple[list[dict], bool]:
     config = source["config"]
     tenant, host, domain, board = (
         config["tenant"], config["host"], config["domain"], config["board"]
@@ -190,9 +222,16 @@ def _fetch_workday(source: dict) -> tuple[list[dict], bool]:
     offset = 0
     total = None
     while offset < _WORKDAY_MAX_JOBS:
+        if offset:
+            time.sleep(_WORKDAY_PAGE_DELAY_SECONDS)
         response = _request_json(
             f"{base}/jobs",
-            {"appliedFacets": {}, "limit": _WORKDAY_PAGE_SIZE, "offset": offset, "searchText": ""},
+            {
+                "appliedFacets": {},
+                "limit": _WORKDAY_PAGE_SIZE,
+                "offset": offset,
+                "searchText": search_text,
+            },
         )
         if not isinstance(response, dict):
             raise JobSourceError("The Workday board returned an unexpected response.")
@@ -226,12 +265,12 @@ def _fetch_workday(source: dict) -> tuple[list[dict], bool]:
     return jobs[:_WORKDAY_MAX_JOBS], complete
 
 
-def fetch_jobs(source: dict) -> tuple[list[dict], bool]:
+def fetch_jobs(source: dict, search_text: str = "") -> tuple[list[dict], bool]:
     """Fetch and normalize a board's public listings; bool indicates completeness."""
     provider = source["provider"]
     board = quote(source["board_key"], safe="")
     if provider == "workday":
-        return _fetch_workday(source)
+        return _fetch_workday(source, search_text)
 
     if provider == "greenhouse":
         response = _request_json(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs")

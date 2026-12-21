@@ -1,5 +1,6 @@
 import datetime as dt
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -99,6 +100,49 @@ class JobHuntingTests(unittest.TestCase):
         self.assertEqual(linked_job["application_id"], existing["id"])
         self.assertEqual(linked_job["status"], "Rejected")
 
+    def test_linking_opening_to_existing_application_does_not_create_or_change_application(self):
+        existing = self.client.post("/api/applications", json={
+            "company": "Example Co",
+            "title": "Analyst",
+            "status": "Interviewing",
+            "applied_date": "2026-11-20",
+            "initial_log": "Interview scheduled",
+        }).get_json()
+        job = self.add_job_opening()
+
+        response = self.client.post(
+            f"/api/job-hunting/jobs/{job['id']}/link",
+            json={"application_id": existing["id"]},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertTrue(result["linked"])
+        self.assertEqual(result["application"]["id"], existing["id"])
+        self.assertEqual(result["application"]["status"], "Interviewing")
+        self.assertEqual(result["application"]["applied_date"], "2026-11-20")
+        self.assertEqual(result["application"]["logs"], existing["logs"])
+        self.assertEqual(len(self.client.get("/api/applications").get_json()), 1)
+        linked_job = self.client.get("/api/job-hunting/jobs").get_json()[0]
+        self.assertEqual(linked_job["application_id"], existing["id"])
+        self.assertEqual(linked_job["status"], "Interviewing")
+
+    def test_linking_requires_an_existing_application_and_an_opening(self):
+        job = self.add_job_opening()
+
+        missing_application = self.client.post(
+            f"/api/job-hunting/jobs/{job['id']}/link",
+            json={"application_id": 999},
+        )
+        self.assertEqual(missing_application.status_code, 404)
+
+        self.client.post(f"/api/job-hunting/jobs/{job['id']}/apply")
+        already_linked = self.client.post(
+            f"/api/job-hunting/jobs/{job['id']}/link",
+            json={"application_id": 999},
+        )
+        self.assertEqual(already_linked.status_code, 409)
+
     def test_manual_job_hunting_listings_are_not_accepted(self):
         response = self.client.post("/api/job-hunting/jobs", json={
             "company": "Example Co",
@@ -116,6 +160,7 @@ class JobHuntingTests(unittest.TestCase):
         criteria_response = self.client.put("/api/job-hunting/criteria", json={
             "title_terms": "Data Engineer\nSQL",
             "locations": "New York\nRemote",
+            "workday_search_text": "Analyst",
         })
         fetched = [{
             "external_id": f"job-{index}",
@@ -133,15 +178,17 @@ class JobHuntingTests(unittest.TestCase):
             ("SQL Engineer", "Albany, NY"),
         ])]
 
-        with patch.object(tracker, "fetch_jobs", return_value=(fetched, True)):
+        with patch.object(tracker, "fetch_jobs", return_value=(fetched, True)) as fetch:
             refresh = self.client.post(f"/api/job-hunting/sources/{source['id']}/refresh")
 
         self.assertEqual(criteria_response.status_code, 200)
         self.assertEqual(criteria_response.get_json()["title_terms"], ["Data Engineer", "SQL"])
         self.assertEqual(criteria_response.get_json()["locations"], ["New York", "Remote"])
+        self.assertEqual(criteria_response.get_json()["workday_search_text"], "Analyst")
         self.assertEqual(refresh.status_code, 200)
         self.assertEqual(refresh.get_json()["found"], 2)
         self.assertEqual(refresh.get_json()["discarded"], 3)
+        self.assertEqual(fetch.call_args.kwargs["search_text"], "Analyst")
         self.assertEqual(
             {job["external_id"] for job in self.client.get("/api/job-hunting/jobs").get_json()},
             {"job-0", "job-3"},
@@ -151,6 +198,7 @@ class JobHuntingTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/job-hunting/criteria").get_json(), {
             "title_terms": ["Data Engineer", "SQL"],
             "locations": ["New York", "Remote"],
+            "workday_search_text": "Analyst",
         })
 
     def test_editing_criteria_prunes_listings_but_preserves_application(self):
@@ -285,6 +333,38 @@ class JobHuntingTests(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0]["source"], "Greenhouse")
         self.assertEqual(jobs[0]["company"], "Acme")
+
+    def test_refresh_persists_rate_limit_cooldown_without_retry_after(self):
+        source = self.client.post("/api/job-hunting/sources", json={
+            "name": "Acme",
+            "source_url": "https://boards.greenhouse.io/acme",
+        }).get_json()
+
+        with patch.object(
+            tracker,
+            "fetch_jobs",
+            side_effect=tracker.JobSourceRateLimitError(
+                "The job board is rate-limiting requests. Try again later."
+            ),
+        ) as fetch:
+            first_response = self.client.post(
+                f"/api/job-hunting/sources/{source['id']}/refresh"
+            )
+            second_response = self.client.post(
+                f"/api/job-hunting/sources/{source['id']}/refresh"
+            )
+
+        self.assertEqual(first_response.status_code, 502)
+        self.assertIn("15 minutes", first_response.get_json()["error"])
+        self.assertEqual(second_response.status_code, 429)
+        self.assertIn("15 minutes", second_response.get_json()["error"])
+        self.assertEqual(fetch.call_count, 1)
+        with tracker.app.app_context():
+            rate_limited_until = tracker.db().execute(
+                "SELECT rate_limited_until FROM job_hunt_sources WHERE id = ?",
+                (source["id"],),
+            ).fetchone()[0]
+        self.assertGreater(rate_limited_until, time.time())
 
     def test_incomplete_refresh_does_not_close_unseen_openings(self):
         source = self.client.post("/api/job-hunting/sources", json={
