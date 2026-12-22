@@ -249,16 +249,27 @@
 .source-panel[open] > summary::before { transform: rotate(45deg); }
 .source-panel > summary::-webkit-details-marker { display: none; }
 .source-list { display: grid; border-top: 1px solid var(--rule-soft); }
-.source-entry {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
+.source-list { overflow-x: auto; }
+.source-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.source-table th {
+  padding: 6px 12px;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  border-bottom: 1px solid var(--rule-soft);
+  white-space: nowrap;
+}
+.source-table td {
   padding: 8px 12px;
+  vertical-align: middle;
   border-bottom: 1px solid var(--rule-soft);
 }
-.source-entry:last-child { border-bottom: 0; }
-.source-entry-info { flex: 1; min-width: 0; }
+.source-table tbody tr:last-child td { border-bottom: 0; }
+.source-col-date { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.source-col-message { max-width: 320px; }
+.source-message-ok { color: var(--muted); }
+.source-col-actions { width: 1%; white-space: nowrap; }
 .source-entry-name { font-weight: 500; }
 .source-entry-meta, .source-entry-error { display: block; font-size: 12px; color: var(--muted); }
 .source-entry-error { color: var(--danger); overflow-wrap: anywhere; }
@@ -646,8 +657,6 @@ dialog.modal[open] { animation: pop .14s ease-out; }
   .search { order: 3; flex-basis: 100%; max-width: none; }
   .topbar-actions { order: 4; flex-basis: 100%; justify-content: flex-end; }
   .topbar #add-btn { order: 4; margin-left: auto; }
-  .source-entry { flex-wrap: wrap; }
-  .source-entry-actions { margin-left: auto; }
   .main { padding: 12px 16px; overflow: auto; }
   .app { height: auto; min-height: 100vh; }
   .grid-wrap { min-height: 50vh; }

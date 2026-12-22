@@ -1,4 +1,5 @@
 import datetime as dt
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -156,11 +157,11 @@ class JobHuntingTests(unittest.TestCase):
         source = self.client.post("/api/job-hunting/sources", json={
             "name": "Acme",
             "source_url": "https://boards.greenhouse.io/acme",
+            "server_search": "Analyst",
         }).get_json()
         criteria_response = self.client.put("/api/job-hunting/criteria", json={
             "title_terms": "Data Engineer\nSQL",
             "locations": "New York\nRemote",
-            "workday_search_text": "Analyst",
         })
         fetched = [{
             "external_id": f"job-{index}",
@@ -184,11 +185,11 @@ class JobHuntingTests(unittest.TestCase):
         self.assertEqual(criteria_response.status_code, 200)
         self.assertEqual(criteria_response.get_json()["title_terms"], ["Data Engineer", "SQL"])
         self.assertEqual(criteria_response.get_json()["locations"], ["New York", "Remote"])
-        self.assertEqual(criteria_response.get_json()["workday_search_text"], "Analyst")
+        self.assertNotIn("workday_search_text", criteria_response.get_json())
         self.assertEqual(refresh.status_code, 200)
         self.assertEqual(refresh.get_json()["found"], 2)
         self.assertEqual(refresh.get_json()["discarded"], 3)
-        self.assertEqual(fetch.call_args.kwargs["search_text"], "Analyst")
+        self.assertEqual(fetch.call_args.kwargs["server_search"], "Analyst")
         self.assertEqual(
             {job["external_id"] for job in self.client.get("/api/job-hunting/jobs").get_json()},
             {"job-0", "job-3"},
@@ -198,8 +199,59 @@ class JobHuntingTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/job-hunting/criteria").get_json(), {
             "title_terms": ["Data Engineer", "SQL"],
             "locations": ["New York", "Remote"],
-            "workday_search_text": "Analyst",
         })
+
+    def test_company_server_search_can_be_updated_or_cleared(self):
+        source = self.client.post("/api/job-hunting/sources", json={
+            "name": "Acme",
+            "source_url": "https://boards.greenhouse.io/acme",
+            "server_search": "Analyst\nSupply Chain",
+        }).get_json()
+
+        updated = self.client.patch(
+            f"/api/job-hunting/sources/{source['id']}",
+            json={"server_search": ""},
+        )
+
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.get_json()["server_search"], "")
+        self.assertEqual(
+            self.client.get("/api/job-hunting/sources").get_json()[0]["server_search"],
+            "",
+        )
+
+    def test_company_name_and_board_can_be_edited(self):
+        source = self.client.post("/api/job-hunting/sources", json={
+            "name": "Acme",
+            "source_url": "https://boards.greenhouse.io/acme",
+        }).get_json()
+
+        updated = self.client.patch(f"/api/job-hunting/sources/{source['id']}", json={
+            "name": "Acme Corp",
+            "source_url": "https://jobs.lever.co/acmecorp",
+            "server_search": "Analyst",
+        })
+
+        self.assertEqual(updated.status_code, 200)
+        data = updated.get_json()
+        self.assertEqual(data["id"], source["id"])
+        self.assertEqual(data["name"], "Acme Corp")
+        self.assertEqual(data["provider"], "lever")
+        self.assertEqual(data["server_search"], "Analyst")
+
+    def test_company_board_edit_rejects_board_tracked_by_another_company(self):
+        self.client.post("/api/job-hunting/sources", json={
+            "name": "Acme", "source_url": "https://boards.greenhouse.io/acme",
+        })
+        other = self.client.post("/api/job-hunting/sources", json={
+            "name": "Beta", "source_url": "https://boards.greenhouse.io/beta",
+        }).get_json()
+
+        clash = self.client.patch(f"/api/job-hunting/sources/{other['id']}", json={
+            "source_url": "https://boards.greenhouse.io/acme",
+        })
+
+        self.assertEqual(clash.status_code, 409)
 
     def test_editing_criteria_prunes_listings_but_preserves_application(self):
         job = self.add_job_opening()
@@ -214,6 +266,101 @@ class JobHuntingTests(unittest.TestCase):
         self.assertEqual(response.get_json()["discarded"], 1)
         self.assertEqual(self.client.get("/api/job-hunting/jobs").get_json(), [])
         self.assertEqual(len(self.client.get("/api/applications").get_json()), 1)
+
+    def test_database_migration_adds_phenom_provider_without_losing_job_links(self):
+        legacy_dir = Path(self.temporary_directory.name) / "legacy-data"
+        legacy_dir.mkdir()
+        legacy_schema = tracker.SCHEMA.replace(", 'phenom'", "").replace(
+            "    rate_limited_until REAL,\n", ""
+        ).replace("    server_search   TEXT NOT NULL DEFAULT '',\n", "").replace(
+            "    locations       TEXT NOT NULL,\n",
+            "    locations       TEXT NOT NULL,\n"
+            "    workday_search_text TEXT NOT NULL DEFAULT '',\n",
+        )
+        with sqlite3.connect(legacy_dir / "jobs.db") as conn:
+            conn.executescript(legacy_schema)
+            conn.execute(
+                """INSERT INTO job_hunt_criteria
+                   (id, title_terms, locations, workday_search_text, updated_at)
+                   VALUES (1, '["Analyst"]', '["Remote"]', 'Analyst\nSupply Chain', ?)""",
+                (tracker.now(),),
+            )
+            conn.execute(
+                """INSERT INTO job_hunt_sources
+                   (id, name, provider, board_key, source_url, config_json, active,
+                    last_checked_at, last_error, created_at)
+                   VALUES (1, 'Acme', 'greenhouse', 'acme',
+                           'https://boards.greenhouse.io/acme', '{}', 1, NULL, '', ?)""",
+                (tracker.now(),),
+            )
+            conn.execute(
+                """INSERT INTO job_hunt_sources
+                   (id, name, provider, board_key, source_url, config_json, active,
+                    last_checked_at, last_error, created_at)
+                   VALUES (2, 'Workday Co', 'workday', 'workday-key',
+                           'https://workday.example/board',
+                           '{"tenant":"workday","host":"wd5","domain":"myworkdayjobs","board":"External"}',
+                           1, NULL, '', ?)""",
+                (tracker.now(),),
+            )
+            conn.execute(
+                """INSERT INTO job_hunt_jobs
+                   (id, source_id, external_id, provider, company, title, location,
+                    post_date, job_url, first_seen_at, last_seen_at, is_open)
+                   VALUES (1, 1, 'job-1', 'greenhouse', 'Acme', 'Analyst', 'Remote',
+                           NULL, 'https://boards.greenhouse.io/acme/jobs/1', ?, ?, 1)""",
+                (tracker.now(), tracker.now()),
+            )
+
+        tracker.init_db(legacy_dir)
+
+        with sqlite3.connect(legacy_dir / "jobs.db") as conn:
+            source = conn.execute(
+                "SELECT provider FROM job_hunt_sources WHERE id = 1"
+            ).fetchone()
+            workday_search = conn.execute(
+                "SELECT server_search FROM job_hunt_sources WHERE id = 2"
+            ).fetchone()[0]
+            job = conn.execute(
+                "SELECT source_id, external_id FROM job_hunt_jobs WHERE id = 1"
+            ).fetchone()
+            conn.execute(
+                """INSERT INTO job_hunt_sources
+                   (name, provider, board_key, source_url, created_at)
+                   VALUES ('PNC', 'phenom', 'pnc', 'https://careers.pnc.com/global/en/search-results?keywords=Analyst', ?)""",
+                (tracker.now(),),
+            )
+            foreign_key_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+
+        self.assertEqual(source[0], "greenhouse")
+        self.assertEqual(workday_search, "Analyst\nSupply Chain")
+        self.assertEqual(tuple(job), (1, "job-1"))
+        self.assertEqual(foreign_key_errors, [])
+
+    def test_server_search_migration_preserves_existing_phenom_keyword(self):
+        legacy_dir = Path(self.temporary_directory.name) / "legacy-phenom-data"
+        legacy_dir.mkdir()
+        legacy_schema = tracker.SCHEMA.replace(
+            "    server_search   TEXT NOT NULL DEFAULT '',\n", ""
+        )
+        with sqlite3.connect(legacy_dir / "jobs.db") as conn:
+            conn.executescript(legacy_schema)
+            conn.execute(
+                """INSERT INTO job_hunt_sources
+                   (name, provider, board_key, source_url, config_json, created_at)
+                   VALUES ('PNC', 'phenom', 'pnc', 'https://careers.pnc.com/global/en/search-results',
+                           '{"host":"careers.pnc.com","search_path":"/global/en/search-results","search_text":"Analyst"}',
+                           ?)""",
+                (tracker.now(),),
+            )
+
+        tracker.init_db(legacy_dir)
+
+        with sqlite3.connect(legacy_dir / "jobs.db") as conn:
+            search = conn.execute(
+                "SELECT server_search FROM job_hunt_sources WHERE provider = 'phenom'"
+            ).fetchone()[0]
+        self.assertEqual(search, "Analyst")
 
     def test_criteria_cannot_be_saved_without_title_terms_or_locations(self):
         before = self.client.get("/api/job-hunting/criteria").get_json()
@@ -333,6 +480,37 @@ class JobHuntingTests(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0]["source"], "Greenhouse")
         self.assertEqual(jobs[0]["company"], "Acme")
+
+    def test_pnc_phenom_source_refreshes_and_stores_public_postings(self):
+        source_response = self.client.post("/api/job-hunting/sources", json={
+            "name": "PNC",
+            "source_url": "https://careers.pnc.com/global/en/search-results?keywords=Analyst",
+        })
+        self.assertEqual(source_response.status_code, 201)
+        source = source_response.get_json()
+        self.assertEqual(source["provider_label"], "Phenom")
+        fetched = [{
+            "external_id": "PNC1GLOBALR244520",
+            "provider": "phenom",
+            "company": "PNC",
+            "title": "Business Analyst",
+            "location": "East Brunswick, New Jersey, United States of America",
+            "post_date": "2026-12-16",
+            "job_url": "https://pnc.wd5.myworkdayjobs.com/External/job/R244520/apply",
+        }]
+
+        with patch.object(tracker, "fetch_jobs", return_value=(fetched, True)) as fetch:
+            response = self.client.post(
+                f"/api/job-hunting/sources/{source['id']}/refresh"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(fetch.call_args.kwargs["server_search"], "Analyst")
+        jobs = self.client.get("/api/job-hunting/jobs").get_json()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["source"], "Phenom")
+        self.assertEqual(jobs[0]["title"], "Business Analyst")
+        self.assertEqual(jobs[0]["job_url"], fetched[0]["job_url"])
 
     def test_refresh_persists_rate_limit_cooldown_without_retry_after(self):
         source = self.client.post("/api/job-hunting/sources", json={

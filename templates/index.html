@@ -196,14 +196,18 @@
       <label class="field span-2">Hosted careers-board URL
         <input name="source_url" type="url" required placeholder="https://boards.greenhouse.io/company" autocomplete="url">
       </label>
-      <p class="field-hint span-2">Supported boards: Greenhouse, Lever, Ashby, and Workday. Add the company’s hosted board URL, not a general search page.</p>
+      <label class="field span-2">Server search (optional)
+        <textarea name="server_search" class="add-text" rows="2" maxlength="120" placeholder="Blank searches all"></textarea>
+      </label>
+      <p class="field-hint span-2">Separate alternative terms with commas or new lines. Workday and PNC search before downloading; other boards filter the downloaded feed. Blank means search all. Edit Criteria is applied afterward.</p>
+      <p class="field-hint span-2">Supported boards: Greenhouse, Lever, Ashby, Workday, and PNC (Phenom).</p>
       <p id="job-source-error" class="form-error span-2" role="alert"></p>
     </div>
     <footer class="modal-foot">
-      <span class="muted">Adding checks this board; later refreshes are manual.</span>
+      <span id="job-source-foot-note" class="muted">Adding checks this board; later refreshes are manual.</span>
       <div class="foot-buttons">
         <button type="button" class="btn btn-quiet" data-close>Cancel</button>
-        <button type="submit" class="btn btn-primary">Track company</button>
+        <button id="job-source-submit" type="submit" class="btn btn-primary">Track company</button>
       </div>
     </footer>
   </form>
@@ -221,15 +225,11 @@
         <textarea name="title_terms" class="add-text" rows="4" required></textarea>
       </label>
       <p class="field-hint span-2">Separate entries with commas or new lines. A title matching any keyword is kept.</p>
-      <label class="field span-2">Workday server-side search
-        <input name="workday_search_text" type="search" maxlength="120" placeholder="Optional, e.g. Analyst">
-      </label>
-      <p class="field-hint span-2">Used to narrow Workday results before downloading. Other board providers ignore this field.</p>
       <label class="field span-2">Allowed locations
         <textarea name="locations" class="add-text" rows="3" required></textarea>
       </label>
       <p class="field-hint span-2">A posting must match at least one title keyword and one location.</p>
-      <p class="notice span-2">Saving removes Job Hunting listings that do not match. Linked applications in Job Tracking are kept. Refresh company boards after saving to find new matches.</p>
+      <p class="notice span-2">Edit Criteria is applied after company-board results are downloaded. Saving removes Job Hunting listings that do not match; linked applications in Job Tracking are kept. Refresh company boards after saving to find new matches.</p>
       <p id="job-hunt-criteria-error" class="form-error span-2" role="alert"></p>
     </div>
     <footer class="modal-foot">

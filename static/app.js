@@ -237,25 +237,31 @@ function renderJobHuntSources() {
       "No company boards tracked. Add a hosted careers-board URL to start."));
     return;
   }
-  list.replaceChildren(...jobHuntState.sources.map((source) => {
-    const refreshed = source.last_checked_at
-      ? `Last refreshed ${fmtDate(source.last_checked_at.slice(0, 10))}`
-      : "Not refreshed yet";
-    const refresh = el("button", {
-      type: "button", class: "btn btn-quiet btn-small",
-      onclick: () => refreshJobSource(source.id),
-    }, "Refresh");
-    const remove = el("button", {
-      type: "button", class: "btn btn-quiet btn-small",
-      onclick: () => removeJobSource(source),
-    }, "Stop tracking");
-    return el("div", { class: "source-entry" },
-      el("div", { class: "source-entry-info" },
-        el("span", { class: "source-entry-name" }, source.name),
-        el("span", { class: "source-entry-meta" }, `${source.provider_label} · ${refreshed}`),
-        source.last_error ? el("span", { class: "source-entry-error" }, source.last_error) : null),
-      el("div", { class: "source-entry-actions" }, refresh, remove));
-  }));
+  const headers = ["Company", "Source", "Server Search", "Last Refresh", "Message", "Action"];
+  const rows = jobHuntState.sources.map((source) => {
+    const btn = (label, onclick) =>
+      el("button", { type: "button", class: "btn btn-quiet btn-small", onclick }, label);
+    return el("tr", {},
+      el("td", { class: "source-col-company" },
+        el("span", { class: "source-entry-name" }, source.name)),
+      el("td", {}, source.provider_label),
+      el("td", { class: source.server_search ? "" : "muted" },
+        source.server_search ? source.server_search.replace(/\n/g, ", ") : "All openings"),
+      el("td", { class: "source-col-date" },
+        source.last_checked_at ? fmtDate(source.last_checked_at.slice(0, 10)) : "Not refreshed yet"),
+      el("td", { class: "source-col-message" },
+        source.last_error
+          ? el("span", { class: "source-entry-error" }, source.last_error)
+          : el("span", { class: "source-message-ok" }, "Complete")),
+      el("td", { class: "source-col-actions" },
+        el("div", { class: "source-entry-actions" },
+          btn("Edit", () => openJobSource(source)),
+          btn("Refresh", () => refreshJobSource(source.id)),
+          btn("Stop tracking", () => removeJobSource(source)))));
+  });
+  list.replaceChildren(el("table", { class: "source-table" },
+    el("thead", {}, el("tr", {}, ...headers.map((h) => el("th", { scope: "col" }, h)))),
+    el("tbody", {}, ...rows)));
 }
 
 function renderJobHunt() {
@@ -263,8 +269,7 @@ function renderJobHunt() {
   const criteria = jobHuntState.criteria;
   $("#job-hunt-criteria-summary").textContent = criteria
     ? `Keeping titles matching any of: ${criteria.title_terms.join(", ")}; locations: ${criteria.locations.join(", ")}.` +
-      (criteria.workday_search_text ? ` Workday search: ${criteria.workday_search_text}.` : "") +
-      " Other postings are discarded."
+      " Edit Criteria runs after each company board is downloaded; nonmatching postings are discarded."
     : "";
   const query = jobHuntState.query;
   const indexes = [];
@@ -935,7 +940,6 @@ async function openJobHuntCriteria() {
     jobHuntState.criteria = criteria;
     jobHuntCriteriaForm.elements.title_terms.value = criteria.title_terms.join("\n");
     jobHuntCriteriaForm.elements.locations.value = criteria.locations.join("\n");
-    jobHuntCriteriaForm.elements.workday_search_text.value = criteria.workday_search_text || "";
     jobHuntCriteriaDialog.showModal();
     jobHuntCriteriaForm.elements.title_terms.focus();
   } catch (err) {
@@ -948,7 +952,6 @@ jobHuntCriteriaForm.addEventListener("submit", async (e) => {
   const body = {
     title_terms: jobHuntCriteriaForm.elements.title_terms.value,
     locations: jobHuntCriteriaForm.elements.locations.value,
-    workday_search_text: jobHuntCriteriaForm.elements.workday_search_text.value,
   };
   try {
     const result = await api("/api/job-hunting/criteria", { method: "PUT", body });
@@ -966,21 +969,52 @@ jobHuntCriteriaForm.addEventListener("submit", async (e) => {
 
 closeOnBackdrop(jobHuntCriteriaDialog);
 
-function openJobSource() {
+let editingJobSource = null;
+
+function openJobSource(source = null) {
+  editingJobSource = source;
   jobSourceForm.reset();
+  delete jobSourceForm.elements.server_search.dataset.edited;
   $("#job-source-error").textContent = "";
+  $("#job-source-title").textContent = source ? `Edit ${source.name}` : "Track a company";
+  $("#job-source-submit").textContent = source ? "Save changes" : "Track company";
+  $("#job-source-foot-note").textContent = source
+    ? "Saving re-checks this board with the updated details."
+    : "Adding checks this board; later refreshes are manual.";
+  if (source) {
+    jobSourceForm.elements.name.value = source.name;
+    jobSourceForm.elements.source_url.value = source.source_url;
+    jobSourceForm.elements.server_search.value = source.server_search || "";
+    jobSourceForm.elements.server_search.dataset.edited = "true";
+  }
   jobSourceDialog.showModal();
   jobSourceForm.elements.name.focus();
 }
+
+jobSourceForm.elements.server_search.addEventListener("input", () => {
+  jobSourceForm.elements.server_search.dataset.edited = "true";
+});
+jobSourceForm.elements.source_url.addEventListener("input", () => {
+  const search = jobSourceForm.elements.server_search;
+  if (search.dataset.edited) return;
+  try {
+    search.value = new URL(jobSourceForm.elements.source_url.value).searchParams.get("keywords") || "";
+  } catch {
+    search.value = "";
+  }
+});
 
 jobSourceForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const body = {
     name: jobSourceForm.elements.name.value.trim(),
     source_url: jobSourceForm.elements.source_url.value.trim(),
+    server_search: jobSourceForm.elements.server_search.value.trim(),
   };
   try {
-    const source = await api("/api/job-hunting/sources", { method: "POST", body });
+    const source = editingJobSource
+      ? await api(`/api/job-hunting/sources/${editingJobSource.id}`, { method: "PATCH", body })
+      : await api("/api/job-hunting/sources", { method: "POST", body });
     jobSourceDialog.close();
     await loadJobHunt();
     await refreshJobSource(source.id);
@@ -1677,7 +1711,7 @@ $("#section-tabs").addEventListener("click", (e) => {
   const button = e.target.closest("[data-view]");
   if (button) setActiveView(button.dataset.view);
 });
-$("#add-job-source").addEventListener("click", openJobSource);
+$("#add-job-source").addEventListener("click", () => openJobSource());
 $("#edit-job-hunt-criteria").addEventListener("click", openJobHuntCriteria);
 document.addEventListener("click", (e) => {
   if (e.target.closest('[data-action="add-job-source"]')) openJobSource();

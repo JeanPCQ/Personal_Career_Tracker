@@ -1,9 +1,10 @@
+import json
 import unittest
 from email.message import Message
+from urllib.error import HTTPError
 from unittest.mock import call, patch
 
 import job_sources
-from urllib.error import HTTPError
 
 
 class JobSourceTests(unittest.TestCase):
@@ -12,13 +13,20 @@ class JobSourceTests(unittest.TestCase):
             "https://boards.greenhouse.io/acme": ("greenhouse", "acme"),
             "https://jobs.lever.co/acme": ("lever", "acme"),
             "https://jobs.ashbyhq.com/acme": ("ashby", "acme"),
-            "https://acme.wd5.myworkdayjobs.com/en-US/External": ("workday", "acme"),
+            "https://acme.wd5.myworkdayjobs.com/en-US/External": (
+                "workday",
+                "acme|wd5|myworkdayjobs|External",
+            ),
+            "https://careers.pnc.com/global/en/search-results?keywords=Analyst": (
+                "phenom",
+                "careers.pnc.com|/global/en|search-results",
+            ),
         }
 
         for url, expected in examples.items():
             with self.subTest(url=url):
                 result = job_sources.parse_board_url(url)
-                self.assertEqual((result["provider"], result["board_key"].split("|")[0]), expected)
+                self.assertEqual((result["provider"], result["board_key"]), expected)
 
     def test_rejects_non_supported_hosts(self):
         with self.assertRaises(job_sources.JobSourceError):
@@ -99,13 +107,27 @@ class JobSourceTests(unittest.TestCase):
         }
 
         with patch.object(job_sources, "_request_json", return_value=response) as request_json:
-            jobs, complete = job_sources.fetch_jobs(source, search_text="Analyst")
+            jobs, complete = job_sources.fetch_jobs(source, server_search="Analyst")
 
         self.assertTrue(complete)
         self.assertEqual(jobs[0]["title"], "Analyst")
         self.assertEqual(jobs[0]["provider"], "workday")
         self.assertIsNone(jobs[0]["post_date"])
         self.assertEqual(request_json.call_args.args[1]["searchText"], "Analyst")
+
+    def test_blank_workday_search_omits_search_text_to_fetch_all(self):
+        source = job_sources.parse_board_url(
+            "https://acme.wd5.myworkdayjobs.com/en-US/External"
+        )
+        source.update(name="Acme")
+        response = {"total": 0, "jobPostings": []}
+
+        with patch.object(job_sources, "_request_json", return_value=response) as request_json:
+            jobs, complete = job_sources.fetch_jobs(source)
+
+        self.assertTrue(complete)
+        self.assertEqual(jobs, [])
+        self.assertNotIn("searchText", request_json.call_args.args[1])
 
     def test_workday_waits_two_seconds_between_result_pages(self):
         source = job_sources.parse_board_url(
@@ -141,6 +163,53 @@ class JobSourceTests(unittest.TestCase):
         sleep.assert_has_calls([call(2)])
         self.assertEqual(sleep.call_count, 1)
 
+    def test_workday_searches_multiple_terms_and_deduplicates_results(self):
+        source = job_sources.parse_board_url(
+            "https://acme.wd5.myworkdayjobs.com/en-US/External"
+        )
+        source.update(name="Acme")
+        analyst_page = {
+            "total": 1,
+            "jobPostings": [{
+                "id": "shared-job",
+                "title": "Business Analyst",
+                "locationsText": "Remote",
+                "externalPath": "/job/analyst/shared-job",
+            }],
+        }
+        supply_chain_page = {
+            "total": 2,
+            "jobPostings": [{
+                "id": "shared-job",
+                "title": "Business Analyst",
+                "locationsText": "Remote",
+                "externalPath": "/job/analyst/shared-job",
+            }, {
+                "id": "supply-chain-job",
+                "title": "Supply Chain Analyst",
+                "locationsText": "New Jersey",
+                "externalPath": "/job/supply-chain/supply-chain-job",
+            }],
+        }
+
+        with patch.object(
+            job_sources, "_request_json", side_effect=[analyst_page, supply_chain_page]
+        ) as request_json, patch.object(job_sources.time, "sleep") as sleep:
+            jobs, complete = job_sources.fetch_jobs(
+                source,
+                server_search="Analyst\nSupply Chain\nanalyst",
+            )
+
+        self.assertTrue(complete)
+        self.assertEqual({job["external_id"] for job in jobs}, {
+            "shared-job", "supply-chain-job",
+        })
+        self.assertEqual(
+            [call.args[1]["searchText"] for call in request_json.call_args_list],
+            ["Analyst", "Supply Chain"],
+        )
+        sleep.assert_called_once_with(15)
+
     def test_rate_limit_error_uses_retry_after_header(self):
         headers = Message()
         headers["Retry-After"] = "120"
@@ -152,6 +221,90 @@ class JobSourceTests(unittest.TestCase):
                 job_sources._request_json("https://example.com/jobs")
 
         self.assertEqual(raised.exception.retry_after_seconds, 120)
+
+    def test_pnc_phenom_search_results_normalize_and_paginate_public_jobs(self):
+        source = job_sources.parse_board_url(
+            "https://careers.pnc.com/global/en/search-results?keywords=Analyst"
+        )
+        source["name"] = "PNC"
+
+        def result_page(postings, total):
+            return f"phApp.ddo = {json.dumps({'eagerLoadRefineSearch': {'status': 'success', 'totalHits': total, 'data': {'jobs': postings}}})};"
+
+        first_page = [{
+            "jobSeqNo": f"PNC1GLOBALR{index}",
+            "jobId": f"R{index}",
+            "title": f"Analyst {index}",
+            "cityStateCountry": "East Brunswick, New Jersey, United States of America",
+            "applyUrl": f"https://pnc.wd5.myworkdayjobs.com/External/job/R{index}/apply",
+            "postedDate": "2026-12-16T00:00:00.000+0000",
+        } for index in range(10)]
+        second_page = [{
+            "jobSeqNo": "PNC1GLOBALR10",
+            "jobId": "R10",
+            "title": "Business Analyst",
+            "cityStateCountry": "Cranbury, New Jersey, United States of America",
+            "applyUrl": "https://pnc.wd5.myworkdayjobs.com/External/job/R10/apply",
+            "postedDate": "2026-12-17T00:00:00.000+0000",
+        }]
+
+        with patch.object(
+            job_sources,
+            "_request_text",
+            side_effect=[result_page(first_page, 11), result_page(second_page, 11)],
+        ) as request_text, patch.object(job_sources.time, "sleep") as sleep:
+            jobs, complete = job_sources.fetch_jobs(source, server_search="Analyst")
+
+        self.assertTrue(complete)
+        self.assertEqual(len(jobs), 11)
+        self.assertEqual(jobs[-1]["title"], "Business Analyst")
+        self.assertEqual(jobs[-1]["location"], "Cranbury, New Jersey, United States of America")
+        self.assertEqual(jobs[-1]["post_date"], "2026-12-17")
+        self.assertEqual(jobs[-1]["provider"], "phenom")
+        self.assertEqual(
+            [call.args[0].split("?")[1] for call in request_text.call_args_list],
+            ["keywords=Analyst&from=0&s=1", "keywords=Analyst&from=10&s=1"],
+        )
+        sleep.assert_called_once_with(2)
+
+    def test_pnc_search_url_can_be_blank_to_search_all(self):
+        source = job_sources.parse_board_url(
+            "https://careers.pnc.com/global/en/search-results"
+        )
+        source["name"] = "PNC"
+        page = 'phApp.ddo = {"eagerLoadRefineSearch":{"totalHits":0,"data":{"jobs":[]}}};'
+
+        with patch.object(job_sources, "_request_text", return_value=page) as request_text:
+            jobs, complete = job_sources.fetch_jobs(source)
+
+        self.assertTrue(complete)
+        self.assertEqual(jobs, [])
+        self.assertEqual(request_text.call_args.args[0].split("?")[1], "from=0&s=1")
+
+    def test_non_workday_server_search_filters_downloaded_feed_locally(self):
+        source = job_sources.parse_board_url("https://boards.greenhouse.io/acme")
+        source["name"] = "Acme"
+        response = {
+            "jobs": [{
+                "id": 1,
+                "title": "Supply Chain Analyst",
+                "location": {"name": "New Jersey"},
+                "absolute_url": "https://boards.greenhouse.io/acme/jobs/1",
+            }, {
+                "id": 2,
+                "title": "Software Engineer",
+                "location": {"name": "Remote"},
+                "absolute_url": "https://boards.greenhouse.io/acme/jobs/2",
+            }],
+        }
+
+        with patch.object(job_sources, "_request_json", return_value=response):
+            jobs, complete = job_sources.fetch_jobs(
+                source, server_search="Analyst\nSupply Chain"
+            )
+
+        self.assertTrue(complete)
+        self.assertEqual([job["external_id"] for job in jobs], ["1"])
 
     def test_rejects_non_https_and_unsupported_source_urls(self):
         for url in ("http://jobs.lever.co/acme", "https://example.com/careers"):
