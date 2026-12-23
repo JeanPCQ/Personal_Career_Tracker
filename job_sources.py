@@ -28,6 +28,15 @@ _WORKDAY_HOST = re.compile(
     re.I,
 )
 _WORKDAY_LOCALE = re.compile(r"[a-z]{2}-[A-Z]{2}\Z", re.I)
+# Filters picked on a Workday careers site show up in its URL, e.g. ?locations=<id>&remoteType=<id>.
+# Their values are opaque IDs, so free-text parameters such as a search box never match.
+_WORKDAY_FACET_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
+_WORKDAY_FACET_VALUE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_WORKDAY_MAX_FACET_VALUES = 50
+# Query parameters that careers links carry for search, tracking or navigation, never as filters.
+_WORKDAY_NON_FILTER_PARAMS = {
+    "q", "source", "src", "ref", "referrer", "redirect", "lang", "locale", "gh_src",
+}
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _WORKDAY_PAGE_SIZE = 20
 _WORKDAY_MAX_JOBS = 200
@@ -127,9 +136,14 @@ def parse_board_url(raw_url: str) -> dict:
         }
         if not _SAFE_BOARD.fullmatch(board) or set(board) == {"."}:
             raise JobSourceError("The Workday careers-board name is invalid.")
+        # The key comes from the board alone, so adding or changing filters keeps the same board.
+        board_key = "|".join(config.values())
+        facets = _workday_facets(query)
+        if facets:
+            config["facets"] = facets
         return {
             "provider": provider,
-            "board_key": "|".join(config.values()),
+            "board_key": board_key,
             "config": config,
             "source_url": url,
         }
@@ -142,6 +156,46 @@ def parse_board_url(raw_url: str) -> dict:
         "config": {},
         "source_url": url,
     }
+
+
+def _workday_facets(query: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Keep the Workday filters (locations, remote type, ...) from a careers-site URL."""
+    facets = {}
+    total = 0
+    for key, values in query.items():
+        if (
+            not _WORKDAY_FACET_KEY.fullmatch(key)
+            or key.lower().startswith("utm_")
+            or key.lower() in _WORKDAY_NON_FILTER_PARAMS
+        ):
+            continue
+        ids = list(dict.fromkeys(
+            value for value in values if _WORKDAY_FACET_VALUE.fullmatch(value)
+        ))
+        if not ids:
+            continue
+        total += len(ids)
+        if total > _WORKDAY_MAX_FACET_VALUES:
+            raise JobSourceError("The Workday URL has too many filters selected.")
+        facets[key] = ids
+    return facets
+
+
+def filters_by_location(config: dict) -> bool:
+    """True when a board's URL filters already narrow jobs by place.
+
+    Workday companies name these filters differently (locations,
+    Location_Region_State_Province, locationRegionStateProvince, ...), so any
+    filter whose name mentions a location, region or country counts. Brand
+    groupings such as QVC's locationHierarchy1 are not places, so they do not.
+    """
+    for key in (config or {}).get("facets", {}):
+        name = re.sub(r"[^a-z]", "", key.lower())
+        if "hierarchy" in name:
+            continue
+        if any(word in name for word in ("location", "region", "country")):
+            return True
+    return False
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
@@ -289,7 +343,8 @@ def _fetch_workday_term(
         if offset:
             time.sleep(_WORKDAY_PAGE_DELAY_SECONDS)
         payload = {
-            "appliedFacets": {},
+            # The same filters as on the Workday site, so only matching jobs are downloaded.
+            "appliedFacets": {key: list(ids) for key, ids in config.get("facets", {}).items()},
             "limit": _WORKDAY_PAGE_SIZE,
             "offset": offset,
         }

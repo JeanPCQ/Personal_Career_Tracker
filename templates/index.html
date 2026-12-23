@@ -196,6 +196,10 @@
       <label class="field span-2">Hosted careers-board URL
         <input name="source_url" type="url" required placeholder="https://boards.greenhouse.io/company" autocomplete="url">
       </label>
+      <div id="job-source-url-hint" class="url-hint span-2" role="note">
+        <p data-board="workday"><strong>Workday:</strong> Apply your filters (such as location or time type) on the company's careers site first, then copy that page's URL and paste it here. Filtering first means fewer requests to the board.</p>
+        <p data-board="other"><strong>Greenhouse, Lever, Ashby, or PNC:</strong> Paste the board's main URL without filters. Use Server Search below to narrow results.</p>
+      </div>
       <label class="field span-2">Server search (optional)
         <textarea name="server_search" class="add-text" rows="2" maxlength="120" placeholder="Blank searches all"></textarea>
       </label>

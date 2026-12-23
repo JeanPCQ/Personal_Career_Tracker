@@ -36,6 +36,7 @@ from job_sources import (
     PROVIDER_LABELS,
     RATE_LIMIT_FALLBACK_SECONDS,
     fetch_jobs,
+    filters_by_location,
     parse_board_url,
 )
 
@@ -147,8 +148,14 @@ def _criterion_matches(value: str, term: str, aliases: dict) -> bool:
 
 
 def job_hunt_matches_criteria(
-    title: str, location: str, criteria: Optional[dict] = None
+    title: str,
+    location: str,
+    criteria: Optional[dict] = None,
+    check_location: bool = True,
 ) -> bool:
+    """check_location is False when the board's own URL filters already picked
+    the places; Workday then often reports only "2 Locations", which no
+    location term can match."""
     if criteria is None:
         criteria = {
             "title_terms": DEFAULT_JOB_HUNT_TITLE_TERMS,
@@ -157,9 +164,18 @@ def job_hunt_matches_criteria(
     return (
         any(_criterion_matches(title, term, JOB_HUNT_TITLE_ALIASES)
             for term in criteria["title_terms"])
-        and any(_criterion_matches(location, term, JOB_HUNT_LOCATION_ALIASES)
-                for term in criteria["locations"])
+        and (not check_location
+             or any(_criterion_matches(location, term, JOB_HUNT_LOCATION_ALIASES)
+                    for term in criteria["locations"]))
     )
+
+
+def _source_checks_location(config_json: Optional[str]) -> bool:
+    try:
+        config = json.loads(config_json or "{}")
+    except (TypeError, ValueError):
+        return True
+    return not filters_by_location(config if isinstance(config, dict) else {})
 
 
 def delete_nonmatching_job_hunt_jobs(
@@ -169,16 +185,17 @@ def delete_nonmatching_job_hunt_jobs(
 ) -> int:
     if criteria is None:
         criteria = job_hunt_criteria_data(conn)
+    query = """SELECT j.id, j.title, j.location, s.config_json
+               FROM job_hunt_jobs j LEFT JOIN job_hunt_sources s ON s.id = j.source_id"""
     if source_id is None:
-        rows = conn.execute("SELECT id, title, location FROM job_hunt_jobs").fetchall()
+        rows = conn.execute(query).fetchall()
     else:
-        rows = conn.execute(
-            "SELECT id, title, location FROM job_hunt_jobs WHERE source_id = ?",
-            (source_id,),
-        ).fetchall()
+        rows = conn.execute(query + " WHERE j.source_id = ?", (source_id,)).fetchall()
     ids = [
         (row[0],) for row in rows
-        if not job_hunt_matches_criteria(row[1], row[2], criteria)
+        if not job_hunt_matches_criteria(
+            row[1], row[2], criteria, check_location=_source_checks_location(row[3])
+        )
     ]
     if ids:
         conn.executemany("DELETE FROM job_hunt_jobs WHERE id = ?", ids)
@@ -943,6 +960,21 @@ def refresh_job_hunt_source(source_id: int):
             )
     source = dict(row)
     source["config"] = json.loads(source.pop("config_json") or "{}")
+    # Read the filters from the saved URL each time, so boards tracked before
+    # URL filters were supported (or saved with older rules) pick them up.
+    try:
+        board = parse_board_url(source["source_url"])
+    except JobSourceError:
+        board = None
+    if board and (board["provider"], board["board_key"]) == (source["provider"], source["board_key"]):
+        if board["config"] != source["config"]:
+            source["config"] = board["config"]
+            conn.execute(
+                "UPDATE job_hunt_sources SET config_json = ? WHERE id = ?",
+                (json.dumps(board["config"]), source_id),
+            )
+            conn.commit()
+    check_location = not filters_by_location(source["config"])
     server_search = source.pop("server_search")
     criteria = job_hunt_criteria_data(conn)
     try:
@@ -984,7 +1016,9 @@ def refresh_job_hunt_source(source_id: int):
     matching_jobs = []
     discarded = 0
     for job in jobs:
-        if job_hunt_matches_criteria(job["title"], job["location"], criteria):
+        if job_hunt_matches_criteria(
+            job["title"], job["location"], criteria, check_location=check_location
+        ):
             matching_jobs.append(job)
         else:
             discarded += 1

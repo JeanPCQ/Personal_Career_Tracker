@@ -987,6 +987,7 @@ function openJobSource(source = null) {
     jobSourceForm.elements.server_search.value = source.server_search || "";
     jobSourceForm.elements.server_search.dataset.edited = "true";
   }
+  updateJobSourceUrlHint();
   jobSourceDialog.showModal();
   jobSourceForm.elements.name.focus();
 }
@@ -994,11 +995,28 @@ function openJobSource(source = null) {
 jobSourceForm.elements.server_search.addEventListener("input", () => {
   jobSourceForm.elements.server_search.dataset.edited = "true";
 });
+// Show only the URL advice that fits the pasted board; show both until one is recognised.
+function updateJobSourceUrlHint() {
+  let host = "";
+  try {
+    const raw = jobSourceForm.elements.source_url.value.trim();
+    host = raw ? new URL(raw.includes("://") ? raw : `https://${raw}`).hostname : "";
+  } catch { /* not a URL yet */ }
+  const isWorkday = /\.myworkday(jobs|site)\.com$/i.test(host);
+  const isOther = /^(boards|job-boards)\.greenhouse\.io$|^jobs\.lever\.co$|^jobs\.ashbyhq\.com$|^careers\.pnc\.com$/i.test(host);
+  const hint = $("#job-source-url-hint");
+  hint.querySelector('[data-board="workday"]').hidden = isOther;
+  hint.querySelector('[data-board="other"]').hidden = isWorkday;
+}
+
+jobSourceForm.elements.source_url.addEventListener("input", updateJobSourceUrlHint);
 jobSourceForm.elements.source_url.addEventListener("input", () => {
   const search = jobSourceForm.elements.server_search;
   if (search.dataset.edited) return;
   try {
-    search.value = new URL(jobSourceForm.elements.source_url.value).searchParams.get("keywords") || "";
+    // PNC links carry keywords=..., Workday links q=...
+    const params = new URL(jobSourceForm.elements.source_url.value).searchParams;
+    search.value = params.get("keywords") || params.get("q") || "";
   } catch {
     search.value = "";
   }

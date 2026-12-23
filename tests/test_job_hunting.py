@@ -253,6 +253,71 @@ class JobHuntingTests(unittest.TestCase):
 
         self.assertEqual(clash.status_code, 409)
 
+    def workday_posting(self, external_id, title, location):
+        return {
+            "external_id": external_id,
+            "provider": "workday",
+            "company": "QVC",
+            "title": title,
+            "location": location,
+            "post_date": None,
+            "job_url": f"https://qvc.wd5.myworkdayjobs.com/QRG/job/{external_id}",
+        }
+
+    def test_location_filtered_workday_board_keeps_multi_location_jobs(self):
+        filtered = self.client.post("/api/job-hunting/sources", json={
+            "name": "QVC",
+            "source_url": "https://qvc.wd5.myworkdayjobs.com/QRG"
+                          "?locations=4c5f10f6363c0125d00c4d3eb201684f",
+        }).get_json()
+        unfiltered = self.client.post("/api/job-hunting/sources", json={
+            "name": "Acme",
+            "source_url": "https://acme.wd5.myworkdayjobs.com/External",
+        }).get_json()
+        postings = [
+            self.workday_posting("R1", "Marketing Analyst", "2 Locations"),
+            self.workday_posting("R2", "Store Associate", "2 Locations"),
+        ]
+
+        with patch.object(tracker, "fetch_jobs", return_value=(postings, True)):
+            kept = self.client.post(f"/api/job-hunting/sources/{filtered['id']}/refresh")
+            dropped = self.client.post(f"/api/job-hunting/sources/{unfiltered['id']}/refresh")
+
+        # Title terms still apply; only the location check is left to the board.
+        self.assertEqual(kept.get_json()["found"], 1)
+        self.assertEqual(dropped.get_json()["found"], 0)
+        saved = self.client.put("/api/job-hunting/criteria", json={
+            "title_terms": "Analyst", "locations": "New Jersey",
+        })
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(
+            [job["title"] for job in self.client.get("/api/job-hunting/jobs").get_json()],
+            ["Marketing Analyst"],
+        )
+
+    def test_refresh_reads_filters_from_saved_url_for_older_boards(self):
+        url = ("https://qvc.wd5.myworkdayjobs.com/QRG"
+               "?locations=4c5f10f6363c0125d00c4d3eb201684f")
+        source = self.client.post("/api/job-hunting/sources", json={
+            "name": "QVC", "source_url": url,
+        }).get_json()
+        with tracker.app.app_context():
+            conn = tracker.db()
+            # As stored before URL filters were kept.
+            conn.execute(
+                "UPDATE job_hunt_sources SET config_json = ? WHERE id = ?",
+                ('{"tenant": "qvc", "host": "wd5", "domain": "myworkdayjobs", "board": "QRG"}',
+                 source["id"]),
+            )
+            conn.commit()
+
+        with patch.object(tracker, "fetch_jobs", return_value=([], True)) as fetch:
+            self.client.post(f"/api/job-hunting/sources/{source['id']}/refresh")
+
+        self.assertEqual(fetch.call_args.args[0]["config"]["facets"], {
+            "locations": ["4c5f10f6363c0125d00c4d3eb201684f"],
+        })
+
     def test_editing_criteria_prunes_listings_but_preserves_application(self):
         job = self.add_job_opening()
         self.client.post(f"/api/job-hunting/jobs/{job['id']}/apply")

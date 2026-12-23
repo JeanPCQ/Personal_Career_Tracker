@@ -56,7 +56,13 @@ folder is ignored by Git as a safeguard for local data.
 - Job Hunting needs a company's hosted careers-board URL; it does not search
   every employer globally. LinkedIn and BioSpace openings are not imported.
   PNC's public Phenom search page is supported. Workday's public feed is
-  undocumented and may be rate-limited.
+  undocumented and may be rate-limited. To keep Workday refreshes small, pick
+  filters such as location or remote type on the company's Workday site, then
+  paste that page's URL: the filters in it are applied to every refresh.
+  Each company names its filters differently, and the app keeps them as they
+  are. When the URL already filters by location (any filter whose name mentions
+  location, region or country), Edit Criteria checks only job titles for that
+  company, because Workday often lists such jobs as just "2 Locations".
 - The chips above the table filter by status; every column also has a funnel filter.
 - Click an ID (like #014) to open the pop-up: Job info, Job description,
   Contacts, Log, PDF attachments. Log entries capture their date and status
