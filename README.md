@@ -30,21 +30,39 @@ folder is ignored by Git as a safeguard for local data.
 - The table is the home screen. Change a status right in the table.
 - Use the Job Tracking / Job Hunting tabs to switch sections; the search box
   follows the active section. Track company boards hosted by Greenhouse, Lever,
-  Ashby or Workday, then refresh openings on demand. Job Hunting follows
-  openings available on those boards; if you find another job and apply, add
-  that application in Job Tracking. Each listing has a stable Job Hunting ID.
-  Marking it applied links it to the application record, adds a dated log
-  entry, and keeps the listing visible with its application status. Both
+  Ashby or Workday, or add PNC's public Phenom search-results URL, then refresh
+  openings on demand. Job Hunting follows openings available on those boards.
+  Each listing has a stable Job Hunting ID. **Apply Now** opens the posting,
+  creates an Applied record in Job Tracking, and links it to the listing;
+  **Link Existing** connects a listing to an existing application. Both
   sections have the same configurable graph.
+- Each tracked company has its own optional **Server search**. Leave it blank
+  to search all openings; comma- or newline-separated terms are alternatives.
+  Workday and PNC (Phenom) use the terms in board searches before paging through
+  results. Greenhouse, Lever and Ashby do not expose search in these feeds, so
+  their downloaded results are filtered locally. **Edit Criteria** remains a
+  separate title/location filter applied after the board results are downloaded.
+- **Edit** next to a tracked company reopens the Track a company form with its
+  name, careers-board URL and server search filled in. Saving re-checks the
+  board; pointing it at a different board closes that company's unapplied
+  listings from the old one.
 - Job Hunting starts with title terms Analyst, SQL, Database, Power BI, Engineer,
   Supply Chain, Buyer, Planner, or Purchasing, and locations New Jersey or
   Remote. Use **Edit Criteria** to change either list; any title term and any
-  location term must match. Your criteria are saved in the JobTracker data
-  folder. Other postings are discarded from Job Hunting; associated Job
-  Tracking applications are not deleted.
+  location term must match.
+  Your criteria are saved in the JobTracker data folder. Other postings are
+  discarded from Job Hunting; associated Job Tracking applications are not
+  deleted.
 - Job Hunting needs a company's hosted careers-board URL; it does not search
   every employer globally. LinkedIn and BioSpace openings are not imported.
-  Workday's public feed is undocumented and may be rate-limited.
+  PNC's public Phenom search page is supported. Workday's public feed is
+  undocumented and may be rate-limited. To keep Workday refreshes small, pick
+  filters such as location or remote type on the company's Workday site, then
+  paste that page's URL: the filters in it are applied to every refresh.
+  Each company names its filters differently, and the app keeps them as they
+  are. When the URL already filters by location (any filter whose name mentions
+  location, region or country), Edit Criteria checks only job titles for that
+  company, because Workday often lists such jobs as just "2 Locations".
 - The chips above the table filter by status; every column also has a funnel filter.
 - Click an ID (like #014) to open the pop-up: Job info, Job description,
   Contacts, Log, PDF attachments. Log entries capture their date and status

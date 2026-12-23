@@ -237,32 +237,39 @@ function renderJobHuntSources() {
       "No company boards tracked. Add a hosted careers-board URL to start."));
     return;
   }
-  list.replaceChildren(...jobHuntState.sources.map((source) => {
-    const refreshed = source.last_checked_at
-      ? `Last refreshed ${fmtDate(source.last_checked_at.slice(0, 10))}`
-      : "Not refreshed yet";
-    const refresh = el("button", {
-      type: "button", class: "btn btn-quiet btn-small",
-      onclick: () => refreshJobSource(source.id),
-    }, "Refresh");
-    const remove = el("button", {
-      type: "button", class: "btn btn-quiet btn-small",
-      onclick: () => removeJobSource(source),
-    }, "Stop tracking");
-    return el("div", { class: "source-entry" },
-      el("div", { class: "source-entry-info" },
-        el("span", { class: "source-entry-name" }, source.name),
-        el("span", { class: "source-entry-meta" }, `${source.provider_label} · ${refreshed}`),
-        source.last_error ? el("span", { class: "source-entry-error" }, source.last_error) : null),
-      el("div", { class: "source-entry-actions" }, refresh, remove));
-  }));
+  const headers = ["Company", "Source", "Server Search", "Last Refresh", "Message", "Action"];
+  const rows = jobHuntState.sources.map((source) => {
+    const btn = (label, onclick) =>
+      el("button", { type: "button", class: "btn btn-quiet btn-small", onclick }, label);
+    return el("tr", {},
+      el("td", { class: "source-col-company" },
+        el("span", { class: "source-entry-name" }, source.name)),
+      el("td", {}, source.provider_label),
+      el("td", { class: source.server_search ? "" : "muted" },
+        source.server_search ? source.server_search.replace(/\n/g, ", ") : "All openings"),
+      el("td", { class: "source-col-date" },
+        source.last_checked_at ? fmtDate(source.last_checked_at.slice(0, 10)) : "Not refreshed yet"),
+      el("td", { class: "source-col-message" },
+        source.last_error
+          ? el("span", { class: "source-entry-error" }, source.last_error)
+          : el("span", { class: "source-message-ok" }, "Complete")),
+      el("td", { class: "source-col-actions" },
+        el("div", { class: "source-entry-actions" },
+          btn("Edit", () => openJobSource(source)),
+          btn("Refresh", () => refreshJobSource(source.id)),
+          btn("Stop tracking", () => removeJobSource(source)))));
+  });
+  list.replaceChildren(el("table", { class: "source-table" },
+    el("thead", {}, el("tr", {}, ...headers.map((h) => el("th", { scope: "col" }, h)))),
+    el("tbody", {}, ...rows)));
 }
 
 function renderJobHunt() {
   renderJobHuntSources();
   const criteria = jobHuntState.criteria;
   $("#job-hunt-criteria-summary").textContent = criteria
-    ? `Keeping titles matching any of: ${criteria.title_terms.join(", ")}; locations: ${criteria.locations.join(", ")}. Other postings are discarded.`
+    ? `Keeping titles matching any of: ${criteria.title_terms.join(", ")}; locations: ${criteria.locations.join(", ")}.` +
+      " Edit Criteria runs after each company board is downloaded; nonmatching postings are discarded."
     : "";
   const query = jobHuntState.query;
   const indexes = [];
@@ -285,10 +292,17 @@ function renderJobHunt() {
         type: "button", class: "btn btn-quiet btn-small",
         onclick: () => openDetail(job.application_id),
       }, `View ${idLabel(job.application_id)}`)
-      : el("button", {
-        type: "button", class: "btn btn-primary btn-small",
-        onclick: () => markJobApplied(job),
-      }, "Mark applied");
+      : el("div", { class: "job-hunt-action-buttons" },
+        el("button", {
+          type: "button", class: "btn btn-primary btn-small",
+          disabled: !job.job_url,
+          title: job.job_url ? "" : "No application portal link is available",
+          onclick: () => applyNowToJob(job),
+        }, "Apply Now"),
+        el("button", {
+          type: "button", class: "btn btn-primary btn-small",
+          onclick: () => openLinkExistingApplication(job),
+        }, "Link existing"));
     const source = job.job_url
       ? el("a", { class: "job-link", href: job.job_url, target: "_blank", rel: "noopener noreferrer" }, job.source)
       : job.source;
@@ -375,18 +389,81 @@ async function removeJobSource(source) {
   }
 }
 
-async function markJobApplied(job) {
+async function applyNowToJob(job) {
+  if (!job.job_url) {
+    toast("No application portal link is available for this opening.", true);
+    return;
+  }
+  window.open(job.job_url, "_blank", "noopener,noreferrer");
   try {
     const result = await api(`/api/job-hunting/jobs/${job.id}/apply`, { method: "POST" });
     upsertApp(result.application);
     await loadJobHunt();
     toast(result.created
-      ? `Added ${idLabel(result.application.id)} to Job Tracking with an application log`
-      : `Already in Job Tracking as ${idLabel(result.application.id)}; no duplicate created`);
+      ? `Added ${idLabel(result.application.id)} to Job Tracking as Applied`
+      : `Linked to ${idLabel(result.application.id)} in Job Tracking; no duplicate created`);
   } catch (e) {
     toast(e.message, true);
   }
 }
+
+const linkApplicationDialog = $("#link-application-dialog");
+const linkApplicationForm = $("#link-application-form");
+let jobToLink = null;
+
+function renderLinkApplicationOptions(query = "") {
+  const search = query.trim().toLowerCase();
+  const matches = state.apps.filter((application) =>
+    [idLabel(application.id), application.company, application.title, application.status]
+      .join(" ").toLowerCase().includes(search));
+  const select = linkApplicationForm.elements.application_id;
+  select.replaceChildren(
+    el("option", { value: "", disabled: true, selected: true },
+      matches.length ? "Select an application" : "No matching applications"),
+    ...matches.map((application) => el("option", { value: application.id },
+      `${idLabel(application.id)} · ${application.company} — ${application.title} · ${application.status}`)),
+  );
+}
+
+function openLinkExistingApplication(job) {
+  jobToLink = job;
+  linkApplicationForm.reset();
+  $("#link-application-error").textContent = "";
+  renderLinkApplicationOptions();
+  linkApplicationDialog.showModal();
+  linkApplicationForm.elements.search.focus();
+}
+
+linkApplicationForm.elements.search.addEventListener("input", (event) => {
+  renderLinkApplicationOptions(event.target.value);
+});
+
+linkApplicationForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const applicationId = Number(linkApplicationForm.elements.application_id.value);
+  if (!jobToLink || !applicationId) {
+    $("#link-application-error").textContent = "Choose an existing application.";
+    return;
+  }
+  const jobLabel = jobHuntIdLabel(jobToLink.id);
+  try {
+    const result = await api(`/api/job-hunting/jobs/${jobToLink.id}/link`, {
+      method: "POST",
+      body: { application_id: applicationId },
+    });
+    linkApplicationDialog.close();
+    jobToLink = null;
+    upsertApp(result.application);
+    await loadJobHunt();
+    toast(result.linked
+      ? `Linked ${jobLabel} to ${idLabel(result.application.id)}`
+      : `${jobLabel} is already linked to ${idLabel(result.application.id)}`);
+  } catch (err) {
+    $("#link-application-error").textContent = err.message;
+  }
+});
+
+closeOnBackdrop(linkApplicationDialog);
 
 function setActiveView(view) {
   const hunting = view === "hunting";
@@ -892,21 +969,70 @@ jobHuntCriteriaForm.addEventListener("submit", async (e) => {
 
 closeOnBackdrop(jobHuntCriteriaDialog);
 
-function openJobSource() {
+let editingJobSource = null;
+
+function openJobSource(source = null) {
+  editingJobSource = source;
   jobSourceForm.reset();
+  delete jobSourceForm.elements.server_search.dataset.edited;
   $("#job-source-error").textContent = "";
+  $("#job-source-title").textContent = source ? `Edit ${source.name}` : "Track a company";
+  $("#job-source-submit").textContent = source ? "Save changes" : "Track company";
+  $("#job-source-foot-note").textContent = source
+    ? "Saving re-checks this board with the updated details."
+    : "Adding checks this board; later refreshes are manual.";
+  if (source) {
+    jobSourceForm.elements.name.value = source.name;
+    jobSourceForm.elements.source_url.value = source.source_url;
+    jobSourceForm.elements.server_search.value = source.server_search || "";
+    jobSourceForm.elements.server_search.dataset.edited = "true";
+  }
+  updateJobSourceUrlHint();
   jobSourceDialog.showModal();
   jobSourceForm.elements.name.focus();
 }
+
+jobSourceForm.elements.server_search.addEventListener("input", () => {
+  jobSourceForm.elements.server_search.dataset.edited = "true";
+});
+// Show only the URL advice that fits the pasted board; show both until one is recognised.
+function updateJobSourceUrlHint() {
+  let host = "";
+  try {
+    const raw = jobSourceForm.elements.source_url.value.trim();
+    host = raw ? new URL(raw.includes("://") ? raw : `https://${raw}`).hostname : "";
+  } catch { /* not a URL yet */ }
+  const isWorkday = /\.myworkday(jobs|site)\.com$/i.test(host);
+  const isOther = /^(boards|job-boards)\.greenhouse\.io$|^jobs\.lever\.co$|^jobs\.ashbyhq\.com$|^careers\.pnc\.com$/i.test(host);
+  const hint = $("#job-source-url-hint");
+  hint.querySelector('[data-board="workday"]').hidden = isOther;
+  hint.querySelector('[data-board="other"]').hidden = isWorkday;
+}
+
+jobSourceForm.elements.source_url.addEventListener("input", updateJobSourceUrlHint);
+jobSourceForm.elements.source_url.addEventListener("input", () => {
+  const search = jobSourceForm.elements.server_search;
+  if (search.dataset.edited) return;
+  try {
+    // PNC links carry keywords=..., Workday links q=...
+    const params = new URL(jobSourceForm.elements.source_url.value).searchParams;
+    search.value = params.get("keywords") || params.get("q") || "";
+  } catch {
+    search.value = "";
+  }
+});
 
 jobSourceForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const body = {
     name: jobSourceForm.elements.name.value.trim(),
     source_url: jobSourceForm.elements.source_url.value.trim(),
+    server_search: jobSourceForm.elements.server_search.value.trim(),
   };
   try {
-    const source = await api("/api/job-hunting/sources", { method: "POST", body });
+    const source = editingJobSource
+      ? await api(`/api/job-hunting/sources/${editingJobSource.id}`, { method: "PATCH", body })
+      : await api("/api/job-hunting/sources", { method: "POST", body });
     jobSourceDialog.close();
     await loadJobHunt();
     await refreshJobSource(source.id);
@@ -1603,7 +1729,7 @@ $("#section-tabs").addEventListener("click", (e) => {
   const button = e.target.closest("[data-view]");
   if (button) setActiveView(button.dataset.view);
 });
-$("#add-job-source").addEventListener("click", openJobSource);
+$("#add-job-source").addEventListener("click", () => openJobSource());
 $("#edit-job-hunt-criteria").addEventListener("click", openJobHuntCriteria);
 document.addEventListener("click", (e) => {
   if (e.target.closest('[data-action="add-job-source"]')) openJobSource();

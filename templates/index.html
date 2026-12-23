@@ -196,14 +196,22 @@
       <label class="field span-2">Hosted careers-board URL
         <input name="source_url" type="url" required placeholder="https://boards.greenhouse.io/company" autocomplete="url">
       </label>
-      <p class="field-hint span-2">Supported boards: Greenhouse, Lever, Ashby, and Workday. Add the company’s hosted board URL, not a general search page.</p>
+      <div id="job-source-url-hint" class="url-hint span-2" role="note">
+        <p data-board="workday"><strong>Workday:</strong> Apply your filters (such as location or time type) on the company's careers site first, then copy that page's URL and paste it here. Filtering first means fewer requests to the board.</p>
+        <p data-board="other"><strong>Greenhouse, Lever, Ashby, or PNC:</strong> Paste the board's main URL without filters. Use Server Search below to narrow results.</p>
+      </div>
+      <label class="field span-2">Server search (optional)
+        <textarea name="server_search" class="add-text" rows="2" maxlength="120" placeholder="Blank searches all"></textarea>
+      </label>
+      <p class="field-hint span-2">Separate alternative terms with commas or new lines. Workday and PNC search before downloading; other boards filter the downloaded feed. Blank means search all. Edit Criteria is applied afterward.</p>
+      <p class="field-hint span-2">Supported boards: Greenhouse, Lever, Ashby, Workday, and PNC (Phenom).</p>
       <p id="job-source-error" class="form-error span-2" role="alert"></p>
     </div>
     <footer class="modal-foot">
-      <span class="muted">Adding checks this board; later refreshes are manual.</span>
+      <span id="job-source-foot-note" class="muted">Adding checks this board; later refreshes are manual.</span>
       <div class="foot-buttons">
         <button type="button" class="btn btn-quiet" data-close>Cancel</button>
-        <button type="submit" class="btn btn-primary">Track company</button>
+        <button id="job-source-submit" type="submit" class="btn btn-primary">Track company</button>
       </div>
     </footer>
   </form>
@@ -225,7 +233,7 @@
         <textarea name="locations" class="add-text" rows="3" required></textarea>
       </label>
       <p class="field-hint span-2">A posting must match at least one title keyword and one location.</p>
-      <p class="notice span-2">Saving removes Job Hunting listings that do not match. Linked applications in Job Tracking are kept. Refresh company boards after saving to find new matches.</p>
+      <p class="notice span-2">Edit Criteria is applied after company-board results are downloaded. Saving removes Job Hunting listings that do not match; linked applications in Job Tracking are kept. Refresh company boards after saving to find new matches.</p>
       <p id="job-hunt-criteria-error" class="form-error span-2" role="alert"></p>
     </div>
     <footer class="modal-foot">
@@ -233,6 +241,33 @@
       <div class="foot-buttons">
         <button type="button" class="btn btn-quiet" data-close>Cancel</button>
         <button type="submit" class="btn btn-primary">Save Criteria</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
+
+<!-- Link a Job Hunting opening to an existing application -->
+<dialog id="link-application-dialog" class="modal modal-small" aria-labelledby="link-application-title">
+  <form id="link-application-form" class="modal-inner" method="dialog" novalidate>
+    <header class="modal-head">
+      <h2 id="link-application-title">Link existing application</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close">&times;</button>
+    </header>
+    <div class="modal-body form-grid">
+      <label class="field span-2">Search applications
+        <input name="search" type="search" autocomplete="off" placeholder="Company, title, or tracking number">
+      </label>
+      <label class="field span-2">Application
+        <select name="application_id" required></select>
+      </label>
+      <p class="field-hint span-2">This links the opening without creating a new tracking number or changing the application’s status or history.</p>
+      <p id="link-application-error" class="form-error span-2" role="alert"></p>
+    </div>
+    <footer class="modal-foot">
+      <span class="muted">Choose an existing Job Tracking record.</span>
+      <div class="foot-buttons">
+        <button type="button" class="btn btn-quiet" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Link application</button>
       </div>
     </footer>
   </form>
